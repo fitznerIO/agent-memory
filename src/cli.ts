@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { buildExtensionDispatch } from "./extensions/tool-registry.ts";
 import { createMemorySystem } from "./index.ts";
-import type { MemoryStoreInput, MemorySystem } from "./index.ts";
+import type { Extension, MemoryStoreInput, MemorySystem } from "./index.ts";
 import { migrateDiscoverConnections } from "./migration/discover-connections.ts";
 import { migrateNamespaceTags } from "./migration/namespace-tags.ts";
 import { migrateSplitFiles } from "./migration/split-files.ts";
@@ -202,6 +202,7 @@ function readImportFiles(
 
 async function initSystem(
   flags: Record<string, string>,
+  extensions: Extension[] = [],
 ): Promise<MemorySystem> {
   const overrides: Record<string, unknown> = {};
 
@@ -255,13 +256,16 @@ async function initSystem(
     );
   }
 
-  const system = createMemorySystem(overrides);
+  const system = createMemorySystem(overrides, { extensions });
   await system.start();
   return system;
 }
 
-async function main(): Promise<void> {
-  const { command, positionals, flags } = parseArgs(process.argv.slice(2));
+async function main(
+  argv: string[],
+  extensions: Extension[] = [],
+): Promise<void> {
+  const { command, positionals, flags } = parseArgs(argv);
 
   if (!command || command === "help") {
     printOut(`agent-memory — Persistent memory for AI agents
@@ -347,7 +351,7 @@ Examples:
   let system: MemorySystem | null = null;
 
   try {
-    system = await initSystem(flags);
+    system = await initSystem(flags, extensions);
 
     // Determine target store for write operations
     const useGlobal = flags.global === "true" && system.globalStore;
@@ -672,8 +676,30 @@ async function drainAndExit(): Promise<never> {
   process.exit(process.exitCode ?? 0);
 }
 
-main().then(drainAndExit, (error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-  return drainAndExit();
-});
+/**
+ * Run the CLI with these arguments, plus extensions that live outside this package. A project
+ * with a private extension writes a small start file instead of changing the core:
+ *
+ *   import { runCli } from "agent-memory/cli";
+ *   import { myExtension } from "./my-extension.ts";
+ *   await runCli(process.argv.slice(2), { extensions: [myExtension] });
+ *
+ * The extensions are known exactly like the built-in ones (install, status, uninstall, tools as
+ * subcommands). No folder scanning, no dynamic import: the start file names them in code. Like
+ * the CLI, this ends the process when the command is done (exit code 0, or 1 on an error).
+ */
+export async function runCli(
+  argv: string[],
+  options?: { extensions?: Extension[] },
+): Promise<void> {
+  await main(argv, options?.extensions ?? []).then(drainAndExit, (error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return drainAndExit();
+  });
+}
+
+// Only as the entry file (`bun src/cli.ts …`, the `agent-memory` bin); importing runs nothing.
+if (import.meta.main) {
+  void runCli(process.argv.slice(2));
+}

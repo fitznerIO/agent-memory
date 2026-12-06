@@ -23,7 +23,8 @@
       "bun": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./src/index.ts"
-    }
+    },
+    "./cli": "./src/cli.ts"
   },
   "files": [
     "src/",
