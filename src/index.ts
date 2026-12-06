@@ -27,6 +27,7 @@ export { findProjectRoot } from "./shared/config.ts";
 import {
   getIdPrefix,
   getRegisteredKnowledgeTypes,
+  isKnowledgeType,
 } from "./shared/knowledge-types.ts";
 import {
   getInverseType,
@@ -98,6 +99,7 @@ import type {
   ConsolidationInput,
   ConsolidationOutput,
   DecayOutput,
+  KnowledgeEntry,
   KnowledgeType,
   Memory,
   MemoryCommitInput,
@@ -121,6 +123,7 @@ import type {
   RebuildIndexOutput,
   SearchResult,
   SessionState,
+  StoreSource,
 } from "./shared/types.ts";
 
 export interface MemorySystem {
@@ -264,6 +267,37 @@ export interface CreateMemoryOptions {
  * Merge built-in and consumer-supplied extensions into one list. A duplicate
  * name throws, so a consumer can never silently shadow a built-in extension.
  */
+/** Reject a --since/--until value that is not a real calendar day written as YYYY-MM-DD. */
+function checkDay(field: "since" | "until", value: string | undefined): void {
+  if (value === undefined) return;
+  const ok =
+    /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) &&
+    new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+  if (!ok) {
+    throw new Error(
+      `Invalid ${field}: ${value} (expected a date as YYYY-MM-DD)`,
+    );
+  }
+}
+
+/** The number in a sequential id (`dec-012` → 12); 0 when there is none. */
+function idNumber(id: string): number {
+  const m = /-(\d+)$/.exec(id);
+  return m ? Number(m[1]) : 0;
+}
+
+/** Newest created first; the same day falls back to the higher id number. */
+function byCreatedDesc(
+  a: { createdAt: string; id: string },
+  b: { createdAt: string; id: string },
+): number {
+  const day = b.createdAt.slice(0, 10).localeCompare(a.createdAt.slice(0, 10));
+  if (day !== 0) return day;
+  const time = b.createdAt.localeCompare(a.createdAt);
+  return time !== 0 ? time : idNumber(b.id) - idNumber(a.id);
+}
+
 function mergeExtensions(
   builtin: Extension[],
   external: Extension[],
@@ -607,30 +641,130 @@ export function createMemorySystem(
     },
 
     async search(input: MemorySearchInput): Promise<MemorySearchOutput> {
-      const queryEmbedding = await embedding.embed(input.query);
-      const limit = input.limit ?? 5;
+      const query = input.query?.trim() ? input.query : undefined;
+      const types = (input.types ?? []).map((t) => t.trim()).filter(Boolean);
+      for (const t of types) {
+        if (!isKnowledgeType(t)) {
+          throw new Error(
+            `Unknown type: ${t} (known: ${getRegisteredKnowledgeTypes().join(", ")})`,
+          );
+        }
+      }
+      checkDay("since", input.since);
+      checkDay("until", input.until);
+      const hasTags = (input.tags ?? []).length > 0;
+      const byKnowledge =
+        types.length > 0 ||
+        input.since !== undefined ||
+        input.until !== undefined;
+      if (!query && !byKnowledge && !hasTags && !input.connected_to) {
+        throw new Error(
+          "search needs a query or at least one filter (query, types, tags, since, until, connected_to)",
+        );
+      }
+      const sort = input.sort ?? (query ? "score" : "date");
 
-      // Build filter sets for v2-lite tag and connected_to filters
-      let tagFilterIds: Set<string> | null = null;
-      let connFilterIds: Set<string> | null = null;
-
-      if (input.tags && input.tags.length > 0) {
-        const ids = await project.searchIndex.getEntriesByTags(input.tags);
-        tagFilterIds = new Set(ids);
+      // Knowledge entries of both stores: the type and date filters and the date sort read them.
+      const entries: Array<KnowledgeEntry & { storeSource: StoreSource }> = [];
+      if (byKnowledge || sort === "date" || !query) {
+        for (const e of await project.searchIndex.getAllKnowledgeEntries()) {
+          entries.push({ ...e, storeSource: "project" });
+        }
+        if (global) {
+          for (const e of await global.searchIndex.getAllKnowledgeEntries()) {
+            entries.push({ ...e, storeSource: "global" });
+          }
+        }
       }
 
+      // Build filter sets; an entry must pass each one that is set.
+      const filters: Set<string>[] = [];
+      if (hasTags) {
+        const tags = input.tags as string[];
+        const ids = await project.searchIndex.getEntriesByTags(tags);
+        if (global)
+          ids.push(...(await global.searchIndex.getEntriesByTags(tags)));
+        filters.push(new Set(ids));
+      }
       if (input.connected_to) {
         const ids = await project.searchIndex.getConnectedEntryIds(
           input.connected_to,
         );
-        connFilterIds = new Set(ids);
+        filters.push(new Set(ids));
+      }
+      if (byKnowledge) {
+        filters.push(
+          new Set(
+            entries
+              .filter((e) => {
+                const day = e.createdAt.slice(0, 10);
+                return (
+                  (types.length === 0 || types.includes(e.type)) &&
+                  (input.since === undefined || day >= input.since) &&
+                  (input.until === undefined || day <= input.until)
+                );
+              })
+              .map((e) => e.id),
+          ),
+        );
+      }
+      const allowIds =
+        filters.length === 0
+          ? undefined
+          : new Set(
+              [...(filters[0] as Set<string>)].filter((id) =>
+                filters.every((set) => set.has(id)),
+              ),
+            );
+
+      // Only filters, no query: list the matching entries, newest first.
+      if (!query) {
+        const limit = input.limit ?? 10;
+        const matches = entries
+          .filter((e) => allowIds?.has(e.id))
+          .sort(byCreatedDesc);
+        const page = await Promise.all(
+          matches.slice(0, limit).map(async (e) => {
+            const store =
+              e.storeSource === "global" && global
+                ? global.store
+                : project.store;
+            let content = "";
+            try {
+              content = (await store.readByPath(e.filePath)).content;
+            } catch {
+              // The index knows an entry whose file is gone; list it without text.
+            }
+            return {
+              content,
+              source: e.filePath,
+              score: 0,
+              exactMatch: false,
+              type: knowledgeToMemoryType(e.type),
+              knowledgeType: e.type,
+              created: e.createdAt.slice(0, 10),
+              lastAccessed: e.lastAccessed ?? e.updatedAt,
+              storeSource: e.storeSource,
+              id: e.id,
+              title: e.title,
+              tags: e.tags,
+              connections: e.connections,
+            };
+          }),
+        );
+        // Same access tracking as a search with a query (#11 is undecided; unchanged here).
+        for (const r of page) {
+          try {
+            await project.searchIndex.updateAccessTracking(r.id);
+          } catch {
+            // Best-effort
+          }
+        }
+        return { results: page, totalFound: matches.length };
       }
 
-      // Both filters together: an entry must pass each one that is set.
-      const allowIds =
-        tagFilterIds && connFilterIds
-          ? new Set([...tagFilterIds].filter((id) => connFilterIds.has(id)))
-          : (tagFilterIds ?? connFilterIds ?? undefined);
+      const queryEmbedding = await embedding.embed(query);
+      const limit = input.limit ?? 5;
 
       // A filtered search keeps its larger pool (limit * 5 → limit * 15 per channel), so its
       // entries keep the scores they always had.
@@ -643,7 +777,7 @@ export function createMemorySystem(
 
       // Search project store
       const projectResults = await project.searchIndex.searchHybrid(
-        input.query,
+        query,
         queryEmbedding.vector,
         hybridOptions,
       );
@@ -652,7 +786,7 @@ export function createMemorySystem(
       let rawResults: SearchResult[];
       if (global) {
         const globalResults = await global.searchIndex.searchHybrid(
-          input.query,
+          query,
           queryEmbedding.vector,
           hybridOptions,
         );
@@ -683,6 +817,8 @@ export function createMemorySystem(
               r.memory.metadata.lastAccessedAt,
             ).toISOString(),
             storeSource: r.storeSource,
+            knowledgeType: knowledgeEntry?.type,
+            created: knowledgeEntry?.createdAt.slice(0, 10),
             // v2-lite enrichment (only if entry exists in knowledge table)
             id: knowledgeEntry?.id ?? id,
             title: knowledgeEntry?.title ?? r.memory.metadata.title,
@@ -691,6 +827,17 @@ export function createMemorySystem(
           };
         }),
       );
+
+      // --sort date: the same hits, newest created first.
+      if (sort === "date") {
+        const createdOf = new Map(entries.map((e) => [e.id, e.createdAt]));
+        enrichedResults.sort((a, b) =>
+          byCreatedDesc(
+            { createdAt: createdOf.get(a.id) ?? "", id: a.id },
+            { createdAt: createdOf.get(b.id) ?? "", id: b.id },
+          ),
+        );
+      }
 
       // Access tracking: update last_accessed and access_count for returned results
       for (const r of enrichedResults) {
