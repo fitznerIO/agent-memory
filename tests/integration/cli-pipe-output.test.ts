@@ -23,7 +23,7 @@ describe("CLI output through a pipe (#29)", () => {
     await system.start();
 
     try {
-      const payload = `${SEARCH_TERM} ${"large pipe payload ".repeat(600)}`;
+      const payload = `${SEARCH_TERM} ${"large pipe payload ".repeat(1_800)}`;
       for (let index = 0; index < 50; index++) {
         await system.memoryStore({
           type: "note",
@@ -43,16 +43,15 @@ describe("CLI output through a pipe (#29)", () => {
   test(
     "search writes complete JSON larger than 64 KiB to stdout",
     () => {
+      // Let the CLI fill its inner pipe before cat starts draining it.
       const process = Bun.spawnSync(
         [
-          "bun",
+          "sh",
+          "-c",
+          'bun "$1" search --query "$2" --limit 100 --no-global | (sleep 2; cat)',
+          "sh",
           CLI,
-          "search",
-          "--query",
           SEARCH_TERM,
-          "--limit",
-          "100",
-          "--no-global",
         ],
         {
           cwd: project,
