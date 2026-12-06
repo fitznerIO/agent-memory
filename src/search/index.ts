@@ -255,6 +255,9 @@ function isFtsQueryError(error: unknown): boolean {
   return error instanceof Error && FTS_QUERY_ERROR.test(error.message);
 }
 
+/** Words FTS5 reads as operators when written in upper case. */
+const FTS_OPERATOR_WORDS = new Set(["AND", "OR", "NOT", "NEAR"]);
+
 /**
  * Sanitize a query string for FTS5 MATCH syntax.
  * Removes characters that would cause FTS5 parse errors (/, ., -, etc.) and appends stems
@@ -285,7 +288,13 @@ function sanitizeFtsQuery(query: string): string {
   // Expand each word with all stems (primary + prefix-stripped + fuzzy) using OR groups:
   // "Stundensätze regulatorisch" → "(Stundensätze OR stundensatz) AND (regulatorisch OR regulator)"
   // FTS5 requires explicit AND when mixing OR groups (implicit AND + OR crashes).
-  const words = sanitized.split(/\s+/).filter((w) => w.length >= 2);
+  // Upper-case AND, OR, NOT and NEAR are FTS5 operators, also inside an OR group: "bread AND
+  // butter" became "bread AND AND AND (butter OR butt)", a syntax error, and the search lost its
+  // full-text channel (#32). Lower-cased they are ordinary words; matching ignores case anyway.
+  const words = sanitized
+    .split(/\s+/)
+    .filter((w) => w.length >= 2)
+    .map((w) => (FTS_OPERATOR_WORDS.has(w) ? w.toLowerCase() : w));
   if (words.length > 0) {
     const groups: string[] = [];
     let hasOrGroup = false;

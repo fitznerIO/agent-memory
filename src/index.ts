@@ -510,6 +510,49 @@ export function createMemorySystem(
   }
 
   /**
+   * A file read from disk as the memory the index expects. Entries written by store() carry the
+   * knowledge-graph frontmatter (`type: decision`, `created`/`updated` as dates), not the v1 fields
+   * the memories table needs; indexing them raw failed on `memories.created_at` (#14). Used by
+   * rebuildIndex() and update(). Files with a v1 type are returned unchanged.
+   */
+  function normalizeForIndex(
+    memory: Memory,
+    knowledgeTypes: Set<string>,
+  ): { memory: Memory; knowledgeType: string | null } {
+    const rawFm = memory.metadata as unknown as Record<string, unknown>;
+    const rawType = rawFm.type as string;
+    if (!knowledgeTypes.has(rawType)) return { memory, knowledgeType: null };
+    const createdTs = rawFm.created
+      ? new Date(String(rawFm.created)).getTime()
+      : Date.now();
+    const updatedTs = rawFm.updated
+      ? new Date(String(rawFm.updated)).getTime()
+      : createdTs;
+    return {
+      knowledgeType: rawType,
+      memory: {
+        metadata: {
+          id: (rawFm.id as string) ?? memory.metadata.id,
+          title: (rawFm.title as string) ?? memory.metadata.title ?? "Untitled",
+          type: knowledgeToMemoryType(
+            rawType as KnowledgeType,
+          ) as Memory["metadata"]["type"],
+          tags: Array.isArray(rawFm.tags)
+            ? (rawFm.tags as string[]).map((t) => String(t).toLowerCase())
+            : [],
+          importance: "medium",
+          createdAt: createdTs,
+          updatedAt: updatedTs,
+          lastAccessedAt: updatedTs,
+          source: "memory-store",
+        },
+        content: memory.content,
+        filePath: memory.filePath,
+      },
+    };
+  }
+
+  /**
    * Write one knowledge entry: next sequential id, markdown file, knowledge + tag + memory index,
    * initial connections. Shared by memoryStore() and memoryStoreBatch() so both produce the same
    * entry. `precomputedVector` skips the model run when the caller embedded the content already.
@@ -925,10 +968,21 @@ export function createMemorySystem(
 
       let indexed = false;
       try {
-        await indexMemoryWithEmbedding(updated, project.searchIndex);
+        const { memory: forIndex, knowledgeType } = normalizeForIndex(
+          updated,
+          new Set(getRegisteredKnowledgeTypes()),
+        );
+        if (knowledgeType) {
+          // The entry was just changed, whatever its frontmatter date says.
+          forIndex.metadata.updatedAt = Date.now();
+        }
+        await indexMemoryWithEmbedding(forIndex, project.searchIndex);
         indexed = true;
-      } catch {
-        // Indexing failed, continue
+      } catch (error) {
+        // The file is written; only the index lags. Say so instead of failing silently (#14).
+        console.error(
+          `[agent-memory] updated ${input.path} but could not re-index it (${(error as Error).message}); run rebuild-index`,
+        );
       }
 
       // Both numbers describe what was WRITTEN, not what was passed in — with mode "append" those
@@ -1023,6 +1077,18 @@ export function createMemorySystem(
         // literally, as whole words, in order, with only spaces or punctuation between them,
         // case-insensitive. The candidate list is not capped: the count below must be exact, and
         // with a cap many near-misses ranked first could push a real phrase match out.
+        // Upper-case AND, OR and NOT read as operators to a person too ("bread AND butter" is
+        // two conditions, not a phrase). The search treats them as words since #32; forget keeps
+        // refusing them, as before (#23): a delete must not guess which reading was meant.
+        if (
+          /(^|[^\p{L}\p{N}_])(AND|OR|NOT)($|[^\p{L}\p{N}_])/u.test(input.query)
+        ) {
+          return {
+            success: false,
+            forgotten: [],
+            message: `Full-text search could not run "${input.query}", so nothing was forgotten. Try the entry id.`,
+          };
+        }
         const phrase = forgetPhrase(input.query);
         let candidates: SearchResult[] = [];
         if (phrase) {
@@ -1048,11 +1114,15 @@ export function createMemorySystem(
         // delete a file that no longer contains the query. A file that is gone or cannot be read is
         // skipped. (An entry whose new text the stale index does not know is missed.)
         const matches: SearchResult[] = [];
+        // Candidates whose file no longer has the text the index holds: edited by hand since the
+        // last index write. forget reads the files anyway, so it can say so (#25).
+        let outdated = 0;
         for (const r of candidates) {
           const file = await project.store
             .readByPath(r.memory.filePath)
             .catch(() => null);
           if (!file || file.metadata.id !== r.memory.metadata.id) continue;
+          if (file.content.trim() !== r.memory.content.trim()) outdated++;
           // A title may be missing or not a string ("title: 2026").
           const title = String(file.metadata.title ?? "");
           if (
@@ -1062,11 +1132,15 @@ export function createMemorySystem(
             matches.push({ ...r, memory: file });
           }
         }
+        const staleNote =
+          outdated === 0
+            ? ""
+            : ` ${outdated} ${outdated === 1 ? "entry has" : "entries have"} an outdated search index (edited since it was indexed), so the result may be incomplete; run rebuild-index.`;
         if (matches.length === 0) {
           return {
             success: true,
             forgotten: [],
-            message: `No entry in the project store contains "${input.query}". Nothing was forgotten.`,
+            message: `No entry in the project store contains "${input.query}". Nothing was forgotten.${staleNote}`,
           };
         }
 
@@ -1088,11 +1162,12 @@ export function createMemorySystem(
             success: false,
             forgotten: [],
             message:
-              input.scope === "topic"
+              (input.scope === "topic"
                 ? `${found} Nothing was forgotten: --scope topic forgets at most ${FORGET_TOPIC_MAX} entries. Forget one id, or narrow the query.`
                 : matches.length > FORGET_TOPIC_MAX
                   ? `${found} Nothing was forgotten: forget one id, or narrow the query.`
-                  : `${found} Nothing was forgotten: forget one id, or use --scope topic.`,
+                  : `${found} Nothing was forgotten: forget one id, or use --scope topic.`) +
+              staleNote,
           };
         }
         targets = matches.map((r) => r.memory);
@@ -1421,53 +1496,48 @@ export function createMemorySystem(
       ]);
 
       // --- Pass 1: Index memories, knowledge entries, and tags ---
-      for (const memory of allMemories) {
+      // Contents are embedded in chunks, one model call per chunk instead of one per file (#15).
+      // Same vectors as one at a time (mean pooling uses the attention mask).
+      const normalized = allMemories.map((memory) => ({
+        raw: memory,
+        ...normalizeForIndex(memory, KNOWLEDGE_TYPES),
+      }));
+      const vectors: Array<Float32Array | undefined> = [];
+      const REBUILD_CHUNK = 16;
+      for (let start = 0; start < normalized.length; start += REBUILD_CHUNK) {
+        const chunk = normalized.slice(start, start + REBUILD_CHUNK);
+        try {
+          const results = await embedding.embedBatch(
+            chunk.map((n) => n.memory.content),
+          );
+          for (const r of results) vectors.push(r.vector);
+        } catch {
+          // One bad text must not cost the whole chunk its vectors: retry one by one.
+          for (const n of chunk) {
+            try {
+              vectors.push((await embedding.embed(n.memory.content)).vector);
+            } catch {
+              vectors.push(undefined);
+            }
+          }
+        }
+      }
+
+      for (const [index, item] of normalized.entries()) {
+        const memory = item.raw;
         const rawFm = memory.metadata as unknown as Record<string, unknown>;
         const rawType = rawFm.type as string;
-        const isV2Lite = KNOWLEDGE_TYPES.has(rawType);
+        const isV2Lite = item.knowledgeType !== null;
+        const normalizedMemory = item.memory;
 
-        let normalizedMemory: Memory;
-        if (isV2Lite) {
-          const createdTs = rawFm.created
-            ? new Date(String(rawFm.created)).getTime()
-            : Date.now();
-          const updatedTs = rawFm.updated
-            ? new Date(String(rawFm.updated)).getTime()
-            : createdTs;
-          normalizedMemory = {
-            metadata: {
-              id: (rawFm.id as string) ?? memory.metadata.id,
-              title:
-                (rawFm.title as string) ?? memory.metadata.title ?? "Untitled",
-              type: knowledgeToMemoryType(
-                rawType as KnowledgeType,
-              ) as Memory["metadata"]["type"],
-              tags: Array.isArray(rawFm.tags)
-                ? (rawFm.tags as string[]).map((t) => String(t).toLowerCase())
-                : [],
-              importance: "medium",
-              createdAt: createdTs,
-              updatedAt: updatedTs,
-              lastAccessedAt: updatedTs,
-              source: "memory-store",
-            },
-            content: memory.content,
-            filePath: memory.filePath,
-          };
-        } else {
-          normalizedMemory = memory;
-        }
-
-        // Embed and index in memories/FTS/vec
-        try {
-          const embResult = await embedding.embed(normalizedMemory.content);
-          const memWithEmbed = Object.assign({}, normalizedMemory, {
-            embedding: embResult.vector,
-          });
-          await project.searchIndex.index(memWithEmbed);
+        // Index in memories/FTS/vec (without a vector when embedding failed: best-effort)
+        const vector = vectors[index];
+        if (vector) {
+          await project.searchIndex.index(
+            Object.assign({}, normalizedMemory, { embedding: vector }),
+          );
           totalEmbeddings++;
-        } catch {
-          // Best-effort: skip files that fail to embed
+        } else {
           await project.searchIndex.index(normalizedMemory);
         }
 
