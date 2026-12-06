@@ -34,7 +34,7 @@ describe("rebuild-index batching guard (#15)", () => {
         ["Orchid deployment", "The orchid service runs on the edge server."],
         ["Copper backup", "Copper archives are copied to cold storage nightly."],
         ["Harbour alert", "The harbour alert checks incoming weather reports."],
-      ]) {
+      ] as const) {
         await system.memoryStore({
           title,
           type: "decision",
