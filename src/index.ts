@@ -1502,23 +1502,20 @@ export function createMemorySystem(
         raw: memory,
         ...normalizeForIndex(memory, KNOWLEDGE_TYPES),
       }));
-      const vectors: Array<Float32Array | undefined> = [];
-      const REBUILD_CHUNK = 16;
-      for (let start = 0; start < normalized.length; start += REBUILD_CHUNK) {
-        const chunk = normalized.slice(start, start + REBUILD_CHUNK);
-        try {
-          const results = await embedding.embedBatch(
-            chunk.map((n) => n.memory.content),
-          );
-          for (const r of results) vectors.push(r.vector);
-        } catch {
-          // One bad text must not cost the whole chunk its vectors: retry one by one.
-          for (const n of chunk) {
-            try {
-              vectors.push((await embedding.embed(n.memory.content)).vector);
-            } catch {
-              vectors.push(undefined);
-            }
+      // embedBatch sorts by length and chunks internally. If the batch fails, fall back to one
+      // text at a time so a single bad text costs only its own vector.
+      let vectors: Array<Float32Array | undefined>;
+      try {
+        vectors = (
+          await embedding.embedBatch(normalized.map((n) => n.memory.content))
+        ).map((r) => r.vector);
+      } catch {
+        vectors = [];
+        for (const n of normalized) {
+          try {
+            vectors.push((await embedding.embed(n.memory.content)).vector);
+          } catch {
+            vectors.push(undefined);
           }
         }
       }
