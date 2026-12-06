@@ -149,17 +149,17 @@ describe("forget(): deletes only entries that contain the query (#8)", () => {
   test(
     "an uppercase OR in the query does not loosen the rule",
     async () => {
-      // FTS5 reads a bare OR as an operator, so full-text search finds entries with either word.
-      // (Only for words without stems — with a stem group the query becomes a syntax error and
-      // finds nothing, which would make this test pass for the wrong reason.)
+      // OR is a word, not an operator, so no entry contains all three words.
       const fts = await system.searchIndex.searchText("cumin OR garlic", 10);
-      expect(fts.length).toBe(2);
+      expect(fts.length).toBe(0);
 
       const result = await system.forget({
         query: "cumin OR garlic",
         scope: "topic",
         confirm: true,
       });
+      expect(result.success).toBe(false);
+      expect(result.message).toContain("could not run");
       expect(result.forgotten).toEqual([]);
       expect(remaining(tempDir)).toEqual(ENTRIES);
     },
@@ -625,9 +625,10 @@ describe("forget(): deletes only entries that contain the query (#8)", () => {
         scope: "entry",
         confirm: true,
       });
+      expect(gone.success).toBe(true);
       expect(gone.forgotten).toEqual([]);
       expect(gone.message).toBe(
-        'No entry in the project store contains "lighthouse keeper". Nothing was forgotten.',
+        'No entry in the project store contains "lighthouse keeper". Nothing was forgotten. 1 entry has an outdated search index (edited since it was indexed), so the result may be incomplete; run rebuild-index.',
       );
       expect(existsSync(path)).toBe(true);
 
