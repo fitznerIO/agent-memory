@@ -83,7 +83,10 @@ describe("search with type, date, and sort filters", () => {
       "dec-003",
       "dec-001",
     ]);
-    expect(result.results.every((entry) => entry.type === "decision")).toBe(
+    expect(
+      result.results.every((entry) => entry.knowledgeType === "decision"),
+    ).toBe(true);
+    expect(result.results.every((entry) => entry.type === "semantic")).toBe(
       true,
     );
   });

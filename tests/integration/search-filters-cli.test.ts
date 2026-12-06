@@ -94,7 +94,8 @@ describe("agent-memory search filter flags", () => {
       expect(output.results[0]).toMatchObject({
         id: "session-002",
         title: "Newest daily plan",
-        type: "session",
+        type: "episodic",
+        knowledgeType: "session",
         tags: ["tagesplan"],
       });
     },
