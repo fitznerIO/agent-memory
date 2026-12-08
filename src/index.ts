@@ -677,20 +677,28 @@ export function createMemorySystem(
         }
       }
 
-      // Build filter sets; an entry must pass each one that is set.
+      // Build filter sets; an entry must pass each one that is set. Both stores number their ids
+      // on their own (dec-001 can be in each), so the sets hold store + id, never a bare id.
+      const keyOf = (store: StoreSource, id: string) => `${store}:${id}`;
       const filters: Set<string>[] = [];
       if (hasTags) {
         const tags = input.tags as string[];
-        const ids = await project.searchIndex.getEntriesByTags(tags);
-        if (global)
-          ids.push(...(await global.searchIndex.getEntriesByTags(tags)));
-        filters.push(new Set(ids));
+        const keys = (await project.searchIndex.getEntriesByTags(tags)).map(
+          (id) => keyOf("project", id),
+        );
+        if (global) {
+          for (const id of await global.searchIndex.getEntriesByTags(tags)) {
+            keys.push(keyOf("global", id));
+          }
+        }
+        filters.push(new Set(keys));
       }
       if (input.connected_to) {
+        // Connections live in the project store only.
         const ids = await project.searchIndex.getConnectedEntryIds(
           input.connected_to,
         );
-        filters.push(new Set(ids));
+        filters.push(new Set(ids.map((id) => keyOf("project", id))));
       }
       if (byKnowledge) {
         filters.push(
@@ -704,24 +712,33 @@ export function createMemorySystem(
                   (input.until === undefined || day <= input.until)
                 );
               })
-              .map((e) => e.id),
+              .map((e) => keyOf(e.storeSource, e.id)),
           ),
         );
       }
-      const allowIds =
+      const allowKeys =
         filters.length === 0
           ? undefined
           : new Set(
-              [...(filters[0] as Set<string>)].filter((id) =>
-                filters.every((set) => set.has(id)),
+              [...(filters[0] as Set<string>)].filter((key) =>
+                filters.every((set) => set.has(key)),
               ),
+            );
+      // The search index of each store gets the bare ids of its own entries only.
+      const allowIdsOf = (store: StoreSource) =>
+        allowKeys === undefined
+          ? undefined
+          : new Set(
+              [...allowKeys]
+                .filter((key) => key.startsWith(`${store}:`))
+                .map((key) => key.slice(store.length + 1)),
             );
 
       // Only filters, no query: list the matching entries, newest first.
       if (!query) {
         const limit = input.limit ?? 10;
         const matches = entries
-          .filter((e) => allowIds?.has(e.id))
+          .filter((e) => allowKeys?.has(keyOf(e.storeSource, e.id)))
           .sort(byCreatedDesc);
         const page = await Promise.all(
           matches.slice(0, limit).map(async (e) => {
@@ -768,18 +785,17 @@ export function createMemorySystem(
 
       // A filtered search keeps its larger pool (limit * 5 → limit * 15 per channel), so its
       // entries keep the scores they always had.
-      const fetchLimit = allowIds ? limit * 5 : limit;
+      const fetchLimit = allowKeys ? limit * 5 : limit;
       const hybridOptions = {
         limit: fetchLimit,
         minScore: input.minScore ?? 0.3,
-        allowIds,
       };
 
       // Search project store
       const projectResults = await project.searchIndex.searchHybrid(
         query,
         queryEmbedding.vector,
-        hybridOptions,
+        { ...hybridOptions, allowIds: allowIdsOf("project") },
       );
 
       // Search global store if available
@@ -788,7 +804,7 @@ export function createMemorySystem(
         const globalResults = await global.searchIndex.searchHybrid(
           query,
           queryEmbedding.vector,
-          hybridOptions,
+          { ...hybridOptions, allowIds: allowIdsOf("global") },
         );
         rawResults = mergeSearchResults(
           projectResults,
@@ -801,11 +817,16 @@ export function createMemorySystem(
 
       const finalResults = rawResults.slice(0, limit);
 
-      // Enrich results with v2-lite metadata
+      // Enrich results with v2-lite metadata, from the store the hit came from: the other store
+      // may hold a different entry under the same id.
       const enrichedResults = await Promise.all(
         finalResults.map(async (r) => {
           const id = r.memory.metadata.id;
-          const knowledgeEntry = await project.searchIndex.getKnowledgeById(id);
+          const index =
+            r.storeSource === "global" && global
+              ? global.searchIndex
+              : project.searchIndex;
+          const knowledgeEntry = await index.getKnowledgeById(id);
 
           return {
             content: r.memory.content,
@@ -830,11 +851,15 @@ export function createMemorySystem(
 
       // --sort date: the same hits, newest created first.
       if (sort === "date") {
-        const createdOf = new Map(entries.map((e) => [e.id, e.createdAt]));
+        const createdOf = new Map(
+          entries.map((e) => [keyOf(e.storeSource, e.id), e.createdAt]),
+        );
+        const createdAt = (r: { storeSource: StoreSource; id: string }) =>
+          createdOf.get(keyOf(r.storeSource, r.id)) ?? "";
         enrichedResults.sort((a, b) =>
           byCreatedDesc(
-            { createdAt: createdOf.get(a.id) ?? "", id: a.id },
-            { createdAt: createdOf.get(b.id) ?? "", id: b.id },
+            { createdAt: createdAt(a), id: a.id },
+            { createdAt: createdAt(b), id: b.id },
           ),
         );
       }
