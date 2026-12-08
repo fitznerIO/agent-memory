@@ -842,7 +842,31 @@ export function createMemorySystem(
             message: `${paths.length} files have the id "${queryId}": ${paths.join(", ")}. Nothing was forgotten: fix the duplicate ids first.`,
           };
         }
-        targets = [await project.store.readByPath(paths[0] as string)];
+        const target = await project.store.readByPath(paths[0] as string);
+        // search lists hits of both stores, and each store numbers its ids on its own. If the
+        // global store has this id too, the id the caller saw may be the global entry, and forget
+        // (project store only) would delete a different one. Picking one is not forget's call.
+        if (global) {
+          const globalPaths = await global.store.findPathsById(queryId);
+          if (globalPaths.length > 0) {
+            const globalTitles = await Promise.all(
+              globalPaths.map(async (path) => {
+                try {
+                  return (await global.store.readByPath(path)).metadata.title;
+                } catch {
+                  return path;
+                }
+              }),
+            );
+            const title = target.metadata.title || (paths[0] as string);
+            return {
+              success: false,
+              forgotten: [],
+              message: `The id "${queryId}" is in the project store ("${title}") and in the global store (${globalTitles.map((t) => `"${t}"`).join(", ")}). forget deletes in the project store only, and a search hit with this id may be the global entry. Nothing was forgotten. To delete the project entry, forget it by its title: --query "${title}".`,
+            };
+          }
+        }
+        targets = [target];
       } else {
         // Otherwise only entries that contain the query as a phrase are deleted. The hybrid score
         // cannot decide that: it is min-max normalised per call, so the best candidate always
