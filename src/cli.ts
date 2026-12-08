@@ -162,7 +162,8 @@ function indexOwner(sqlitePath: string): string {
 /**
  * Read the files for `import`: each must hold a JSON array of store inputs. Everything is read and
  * checked here, before the memory system starts, so a typo in file 3 writes nothing from file 1.
- * Entry checks (type, title, content) run again in memoryStoreBatch, which names the bad entry.
+ * Entry checks (type, title, content, connections and their targets) run in memoryStoreBatch,
+ * before it writes anything; it names the bad entry.
  */
 function readImportFiles(
   files: string[],

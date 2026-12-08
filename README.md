@@ -401,8 +401,10 @@ bun run cli -- store --title "Webhook statt Polling" --type decision \
 
 # Store many entries in one run (model loads once, contents are embedded in batches)
 # Each file: a JSON array of {"type", "title", "tags"?, "content", "connections"?}.
-# All files are checked before anything is written. An entry the store already holds
-# (same type, title and content) is skipped, so a broken run can simply be started again.
+# All files are checked before anything is written, connections included: each needs a known
+# type and a target that is already in the store (not an entry of the same import).
+# An entry the store already holds (same type, title and content) is skipped, so a broken
+# run can simply be started again.
 bun run cli -- import entries-1.json entries-2.json --quiet   # → imported 445 stored, 0 skipped
 
 # Connect two entries

@@ -97,6 +97,7 @@ import type {
   ArchiveCandidate,
   CommitType,
   Connection,
+  ConnectionType,
   ConsolidationInput,
   ConsolidationOutput,
   DecayOutput,
@@ -147,8 +148,45 @@ function storeInputProblem(input: unknown): string | null {
   ) {
     return "tags must be an array of strings";
   }
-  if (i.connections !== undefined && !Array.isArray(i.connections)) {
-    return "connections must be an array";
+  if (i.connections !== undefined) {
+    if (!Array.isArray(i.connections)) return "connections must be an array";
+    for (const [n, connection] of i.connections.entries()) {
+      const problem = connectionProblem(connection);
+      if (problem) return `connection ${n}: ${problem}`;
+    }
+  }
+  return null;
+}
+
+const CONNECTION_TYPES: readonly ConnectionType[] = [
+  "related",
+  "builds_on",
+  "contradicts",
+  "part_of",
+  "supersedes",
+];
+
+/** Why a connection of a store input is malformed, or null. Whether its target exists is checked by the caller. */
+function connectionProblem(connection: unknown): string | null {
+  if (
+    typeof connection !== "object" ||
+    connection === null ||
+    Array.isArray(connection)
+  ) {
+    return "must be an object with target and type";
+  }
+  const c = connection as Record<string, unknown>;
+  if (typeof c.target !== "string" || c.target.trim() === "") {
+    return "target must be a non-empty string";
+  }
+  if (c.type === undefined) {
+    return `type is missing (known: ${CONNECTION_TYPES.join(", ")})`;
+  }
+  if (!CONNECTION_TYPES.includes(c.type as ConnectionType)) {
+    return `unknown type ${JSON.stringify(c.type)} (known: ${CONNECTION_TYPES.join(", ")})`;
+  }
+  if (c.note !== undefined && typeof c.note !== "string") {
+    return "note must be a string";
   }
   return null;
 }
@@ -1205,12 +1243,27 @@ export function createMemorySystem(
         string,
         Array<{ id: string; filePath: string; content?: string }>
       >();
+      const storedIds = new Set<string>();
       for (const entry of await project.searchIndex.getAllKnowledgeEntries()) {
         const key = keyOf(entry.type, entry.title);
         const list = existing.get(key) ?? [];
         list.push({ id: entry.id, filePath: entry.filePath });
         existing.set(key, list);
+        storedIds.add(entry.id);
       }
+
+      // Every connection target must exist before the run. An entry of this batch cannot be a
+      // target: its id is assigned while writing, so the file cannot know it.
+      inputs.forEach((input, index) => {
+        for (const [n, c] of (input.connections ?? []).entries()) {
+          if (!storedIds.has(c.target)) {
+            throw new Error(
+              `entry ${index}: connection ${n}: target ${JSON.stringify(c.target)} is not in the project store (a connection can only point to an entry stored before the import)`,
+            );
+          }
+        }
+      });
+
       const contentOf = (entry: { filePath: string; content?: string }) => {
         if (entry.content === undefined) {
           const abs = join(config.baseDir, entry.filePath);
