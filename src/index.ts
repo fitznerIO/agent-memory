@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { mkdir, realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { createConsolidationAgent } from "./consolidation/agent.ts";
 import type { ExistingEntry } from "./consolidation/types.ts";
 import { createEmbeddingEngine } from "./embedding/engine.ts";
@@ -285,6 +285,15 @@ const NON_WORD = "[^\\p{L}\\p{M}\\p{N}_]";
 const FORGET_TOPIC_MAX = 10;
 /** How many ids a refusal lists before "and N more". */
 const FORGET_LISTED_IDS = 10;
+
+/** The real path of a file (symlinks resolved), or its absolute path if it cannot be resolved. */
+async function realFile(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    return resolve(path);
+  }
+}
 
 /**
  * Digits of any script as ASCII: "١٣٠" and "１３０" become "130". Unicode encodes every set of
@@ -846,23 +855,39 @@ export function createMemorySystem(
         // search lists hits of both stores, and each store numbers its ids on its own. If the
         // global store has this id too, the id the caller saw may be the global entry, and forget
         // (project store only) would delete a different one. Picking one is not forget's call.
-        if (global) {
-          const globalPaths = await global.store.findPathsById(queryId);
+        if (global && config.globalDir) {
+          // One folder can serve as both stores (the CLI run where the project root resolves to
+          // the global default). A global match that is the very same file is no conflict.
+          const projectFile = await realFile(
+            join(config.baseDir, paths[0] as string),
+          );
+          const globalPaths: string[] = [];
+          for (const path of await global.store.findPathsById(queryId)) {
+            if (
+              (await realFile(join(config.globalDir, path))) !== projectFile
+            ) {
+              globalPaths.push(path);
+            }
+          }
           if (globalPaths.length > 0) {
             const globalTitles = await Promise.all(
               globalPaths.map(async (path) => {
                 try {
-                  return (await global.store.readByPath(path)).metadata.title;
+                  return (
+                    (await global.store.readByPath(path)).metadata.title || path
+                  );
                 } catch {
                   return path;
                 }
               }),
             );
             const title = target.metadata.title || (paths[0] as string);
+            // The way out names the id, not the title: a title is free text and may itself be an
+            // id ("dec-002") or contain one, and forget treats such a query as an id or refuses it.
             return {
               success: false,
               forgotten: [],
-              message: `The id "${queryId}" is in the project store ("${title}") and in the global store (${globalTitles.map((t) => `"${t}"`).join(", ")}). forget deletes in the project store only, and a search hit with this id may be the global entry. Nothing was forgotten. To delete the project entry, forget it by its title: --query "${title}".`,
+              message: `The id "${queryId}" is in the project store ("${title}") and in the global store (${globalTitles.map((t) => `"${t}"`).join(", ")}). forget deletes in the project store only, and a search hit with this id may be the global entry. Nothing was forgotten. To delete the project entry, forget the id with the global store switched off: --query ${queryId} --no-global.`,
             };
           }
         }
