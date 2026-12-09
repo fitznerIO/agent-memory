@@ -839,7 +839,7 @@ export function createMemorySystem(
         return {
           success: false,
           forgotten: [],
-          message: `The query contains entry ids (${ids.join(", ")}). Nothing was forgotten: forget one id at a time, e.g. --query ${ids[0]}.`,
+          message: `The query contains entry ids (${ids.join(", ")}). Nothing was forgotten: forget one id at a time, e.g. --query ${shellWord(ids[0] as string)}`,
         };
       }
       const queryId = ids[0];
