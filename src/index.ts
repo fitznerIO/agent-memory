@@ -286,6 +286,17 @@ const FORGET_TOPIC_MAX = 10;
 /** How many ids a refusal lists before "and N more". */
 const FORGET_LISTED_IDS = 10;
 
+/**
+ * A word for a command a message suggests, safe to paste into a POSIX shell: as is when it holds
+ * only letters, digits, ".", "_" and "-", otherwise in single quotes. Built-in ids stay plain; an
+ * extension may register an id prefix with any characters (";", spaces).
+ */
+function shellWord(word: string): string {
+  return /^[A-Za-z0-9._-]+$/.test(word)
+    ? word
+    : `'${word.replaceAll("'", "'\\''")}'`;
+}
+
 /** The real path of a file (symlinks resolved), or its absolute path if it cannot be resolved. */
 async function realFile(path: string): Promise<string> {
   try {
@@ -884,10 +895,12 @@ export function createMemorySystem(
             const title = target.metadata.title || (paths[0] as string);
             // The way out names the id, not the title: a title is free text and may itself be an
             // id ("dec-002") or contain one, and forget treats such a query as an id or refuses it.
+            // The command ends the message without a period: copied along, "--no-global." is an
+            // unknown flag the CLI ignores, and the same refusal comes back.
             return {
               success: false,
               forgotten: [],
-              message: `The id "${queryId}" is in the project store ("${title}") and in the global store (${globalTitles.map((t) => `"${t}"`).join(", ")}). forget deletes in the project store only, and a search hit with this id may be the global entry. Nothing was forgotten. To delete the project entry, forget the id with the global store switched off: --query ${queryId} --no-global.`,
+              message: `The id "${queryId}" is in the project store ("${title}") and in the global store (${globalTitles.map((t) => `"${t}"`).join(", ")}). forget deletes in the project store only, and a search hit with this id may be the global entry. Nothing was forgotten. To delete the project entry, forget the id with the global store switched off: --query ${shellWord(queryId)} --no-global`,
             };
           }
         }
