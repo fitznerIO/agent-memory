@@ -104,7 +104,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after editing files by hand run `rebuild-index`. If a delete fails half-way,
   `forget` stops and says which files are already gone (`Forgot 1 of 2, then could
   not delete …`) instead of throwing. A title that is not text (`title: 2026`) or
-  missing no longer breaks it. `forget` works on the project store only. The CLI rejects a `--scope` other than `entry`/`topic` and a
+  missing no longer breaks it. `forget` works on the project store only. If the
+  global store has an entry with the same id, it deletes nothing: each store numbers
+  its ids on its own and `search` lists hits of both, so the id may mean the global
+  entry — after a search hit on the global `dec-001`, `forget --query dec-001`
+  deleted the project `dec-001`. The message names both entries and suggests
+  `--query <id> --no-global` to delete the project one; when both stores are the
+  same folder, the id is deleted as usual. The CLI rejects a `--scope` other than `entry`/`topic` and a
   `--query` without a value.
 - **The store's path check needs a directory separator.** It only asked whether
   a path started with the store directory, so for a store at `/x/store` it let
