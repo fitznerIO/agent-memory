@@ -114,7 +114,11 @@ function printOut(text: string): void {
     try {
       offset += writeSync(1, buf, offset, buf.length - offset);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      // Leser hat die Pipe geschlossen (`| head`, `| true`): die Arbeit ist getan, nur niemand liest
+      // mehr. Still aufhören statt Exit 1, sonst wiederholt ein Agent ein erfolgreiches `store`.
+      if (code === "EPIPE") return;
+      if (code !== "EAGAIN") throw error;
       Atomics.wait(pause, 0, 0, 5);
     }
   }

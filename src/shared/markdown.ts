@@ -20,18 +20,19 @@ export function parseMarkdown(raw: string): MarkdownDocument {
     return { frontmatter: {}, body: trimmed };
   }
 
-  // Find the closing --- delimiter
+  // Schließender Begrenzer: eine eigene Zeile "---". Ein "---" in einem Wert (Titel, Tag, Notiz)
+  // beendete sonst das Frontmatter, und der Body wurde falsch gelesen (Review von #34).
   const afterFirstDelimiter = trimmed.slice(3); // Remove opening ---
-  const secondDelimiterIndex = afterFirstDelimiter.indexOf("---");
+  const closing = /^---[ \t]*\r?$/m.exec(afterFirstDelimiter);
 
-  if (secondDelimiterIndex === -1) {
+  if (!closing) {
     return { frontmatter: {}, body: trimmed };
   }
 
-  const frontmatterRaw = afterFirstDelimiter
-    .slice(0, secondDelimiterIndex)
+  const frontmatterRaw = afterFirstDelimiter.slice(0, closing.index).trim();
+  const body = afterFirstDelimiter
+    .slice(closing.index + closing[0].length)
     .trim();
-  const body = afterFirstDelimiter.slice(secondDelimiterIndex + 3).trim();
 
   let frontmatter: Record<string, unknown> = {};
   if (frontmatterRaw) {
