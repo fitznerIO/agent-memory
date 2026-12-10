@@ -1080,13 +1080,14 @@ export function createMemorySystem(
         // Upper-case AND, OR and NOT read as operators to a person too ("bread AND butter" is
         // two conditions, not a phrase). The search treats them as words since #32; forget keeps
         // refusing them, as before (#23): a delete must not guess which reading was meant.
+        // Die Meldung nennt die Regel: die Suche führt die Anfrage seit #32 ja aus.
         if (
           /(^|[^\p{L}\p{N}_])(AND|OR|NOT)($|[^\p{L}\p{N}_])/u.test(input.query)
         ) {
           return {
             success: false,
             forgotten: [],
-            message: `Full-text search could not run "${input.query}", so nothing was forgotten. Try the entry id.`,
+            message: `Upper-case AND, OR and NOT are ambiguous in a delete, so nothing was forgotten for "${input.query}". Write them in lower case or use the entry id.`,
           };
         }
         const phrase = forgetPhrase(input.query);

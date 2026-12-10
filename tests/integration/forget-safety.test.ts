@@ -159,7 +159,7 @@ describe("forget(): deletes only entries that contain the query (#8)", () => {
         confirm: true,
       });
       expect(result.success).toBe(false);
-      expect(result.message).toContain("could not run");
+      expect(result.message).toContain("ambiguous in a delete");
       expect(result.forgotten).toEqual([]);
       expect(remaining(tempDir)).toEqual(ENTRIES);
     },
@@ -590,8 +590,11 @@ describe("forget(): deletes only entries that contain the query (#8)", () => {
           const result = await system.forget({ query, scope, confirm: true });
           expect(result.success).toBe(false);
           expect(result.forgotten).toEqual([]);
+          // "A" kann die Volltextsuche nicht ausführen; AND/OR/NOT verweigert forget per Regel (#32).
           expect(result.message).toBe(
-            `Full-text search could not run "${query}", so nothing was forgotten. Try the entry id.`,
+            query === "A"
+              ? `Full-text search could not run "${query}", so nothing was forgotten. Try the entry id.`
+              : `Upper-case AND, OR and NOT are ambiguous in a delete, so nothing was forgotten for "${query}". Write them in lower case or use the entry id.`,
           );
         }
       }

@@ -81,7 +81,7 @@ describe("upper-case FTS operator words (#32)", () => {
         success: false,
         forgotten: [],
         message:
-          'Full-text search could not run "bread AND butter", so nothing was forgotten. Try the entry id.',
+          'Upper-case AND, OR and NOT are ambiguous in a delete, so nothing was forgotten for "bread AND butter". Write them in lower case or use the entry id.',
       });
     },
     TEST_TIMEOUT,
