@@ -328,6 +328,21 @@ export interface MemoryStoreOutput {
   existing_tags: string[];
 }
 
+/**
+ * Result of memoryStoreBatch: one row per input, in input order. `skipped` means the store already
+ * held an entry with the same type, title and content (so a broken run can simply be started again).
+ */
+export interface MemoryStoreBatchOutput {
+  stored: number;
+  skipped: number;
+  results: Array<{
+    index: number;
+    status: "stored" | "skipped";
+    id: string;
+    file_path: string;
+  }>;
+}
+
 // Tool I/O for memory_connect (v2-lite)
 
 export interface MemoryConnectInput {

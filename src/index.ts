@@ -27,6 +27,7 @@ export { findProjectRoot } from "./shared/config.ts";
 import {
   getIdPrefix,
   getRegisteredKnowledgeTypes,
+  isKnowledgeType,
 } from "./shared/knowledge-types.ts";
 import {
   getInverseType,
@@ -63,6 +64,7 @@ export type {
   MemoryReadOutput,
   MemorySearchInput,
   MemorySearchOutput,
+  MemoryStoreBatchOutput,
   MemoryStoreInput,
   MemoryStoreOutput,
   MemoryTraverseInput,
@@ -95,6 +97,7 @@ import type {
   ArchiveCandidate,
   CommitType,
   Connection,
+  ConnectionType,
   ConsolidationInput,
   ConsolidationOutput,
   DecayOutput,
@@ -112,6 +115,7 @@ import type {
   MemoryReadOutput,
   MemorySearchInput,
   MemorySearchOutput,
+  MemoryStoreBatchOutput,
   MemoryStoreInput,
   MemoryStoreOutput,
   MemoryTraverseInput,
@@ -122,6 +126,73 @@ import type {
   SearchResult,
   SessionState,
 } from "./shared/types.ts";
+
+/** Why an input cannot be stored, or null. Checked for every entry before a batch writes anything. */
+function storeInputProblem(input: unknown): string | null {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return "must be an object with type, title and content";
+  }
+  const i = input as Record<string, unknown>;
+  if (typeof i.title !== "string" || i.title.trim() === "") {
+    return "title must be a non-empty string";
+  }
+  if (typeof i.content !== "string" || i.content.trim() === "") {
+    return "content must be a non-empty string";
+  }
+  if (typeof i.type !== "string" || !isKnowledgeType(i.type)) {
+    return `unknown type ${JSON.stringify(i.type)} (known: ${getRegisteredKnowledgeTypes().join(", ")})`;
+  }
+  if (
+    i.tags !== undefined &&
+    (!Array.isArray(i.tags) || i.tags.some((t) => typeof t !== "string"))
+  ) {
+    return "tags must be an array of strings";
+  }
+  if (i.connections !== undefined) {
+    if (!Array.isArray(i.connections)) return "connections must be an array";
+    for (const [n, connection] of i.connections.entries()) {
+      const problem = connectionProblem(connection);
+      if (problem) return `connection ${n}: ${problem}`;
+    }
+  }
+  return null;
+}
+
+const CONNECTION_TYPES: readonly ConnectionType[] = [
+  "related",
+  "builds_on",
+  "contradicts",
+  "part_of",
+  "supersedes",
+];
+
+/** Why a connection of a store input is malformed, or null. Whether its target exists is checked by the caller. */
+function connectionProblem(connection: unknown): string | null {
+  if (
+    typeof connection !== "object" ||
+    connection === null ||
+    Array.isArray(connection)
+  ) {
+    return "must be an object with target and type";
+  }
+  const c = connection as Record<string, unknown>;
+  if (typeof c.target !== "string" || c.target.trim() === "") {
+    return "target must be a non-empty string";
+  }
+  if (c.type === undefined) {
+    return `type is missing (known: ${CONNECTION_TYPES.join(", ")})`;
+  }
+  if (!CONNECTION_TYPES.includes(c.type as ConnectionType)) {
+    return `unknown type ${JSON.stringify(c.type)} (known: ${CONNECTION_TYPES.join(", ")})`;
+  }
+  if (c.note !== undefined && typeof c.note !== "string") {
+    return "note must be a string";
+  }
+  return null;
+}
+
+/** How many entries a batch embeds and writes before it reports progress. */
+const STORE_BATCH_CHUNK = 16;
 
 export interface MemorySystem {
   // v1 Tools API
@@ -134,6 +205,15 @@ export interface MemorySystem {
 
   // v2-lite Tools API
   memoryStore(input: MemoryStoreInput): Promise<MemoryStoreOutput>;
+  /**
+   * Store many entries in one run: the model loads once and contents are embedded in batches.
+   * Every input is validated before anything is written; an entry the store already holds (same
+   * type, title and content) is skipped, so a broken run can be started again.
+   */
+  memoryStoreBatch(
+    inputs: MemoryStoreInput[],
+    options?: { onProgress?: (done: number, total: number) => void },
+  ): Promise<MemoryStoreBatchOutput>;
   memoryConnect(input: MemoryConnectInput): Promise<MemoryConnectOutput>;
   memoryTraverse(input: MemoryTraverseInput): Promise<MemoryTraverseOutput>;
 
@@ -384,15 +464,18 @@ export function createMemorySystem(
   let session: SessionState | null = null;
   let loadedExtensions: LoadedExtension[] = [];
 
+  /** Index a memory with its vector. Pass `vector` when it is already computed (batch import). */
   async function indexMemoryWithEmbedding(
     memory: Memory,
     searchIndex: SearchIndex,
-  ): Promise<void> {
-    const result = await embedding.embed(memory.content);
+    vector?: Float32Array,
+  ): Promise<Float32Array> {
+    const embedded = vector ?? (await embedding.embed(memory.content)).vector;
     const memoryWithEmbedding = Object.assign({}, memory, {
-      embedding: result.vector,
+      embedding: embedded,
     });
     await searchIndex.index(memoryWithEmbedding);
+    return embedded;
   }
 
   /**
@@ -405,8 +488,12 @@ export function createMemorySystem(
     content: string,
     excludeId: string,
     limit = 5,
+    contentVector?: Float32Array,
   ): Promise<Array<{ id: string; title: string; relevance: number }>> {
-    const queryEmbed = await embedding.embed(content);
+    // store() has just embedded the same text for the index; reuse it instead of a second model run.
+    const queryEmbed = {
+      vector: contentVector ?? (await embedding.embed(content)).vector,
+    };
 
     let ftsResults: SearchResult[] = [];
     try {
@@ -458,6 +545,125 @@ export function createMemorySystem(
       .sort((a, b) => b.relevance - a.relevance)
       .slice(0, limit)
       .map((c) => ({ ...c, relevance: Math.round(c.relevance * 1000) / 1000 }));
+  }
+
+  /**
+   * Write one knowledge entry: next sequential id, markdown file, knowledge + tag + memory index,
+   * initial connections. Shared by memoryStore() and memoryStoreBatch() so both produce the same
+   * entry. `precomputedVector` skips the model run when the caller embedded the content already.
+   */
+  async function writeKnowledgeEntry(
+    input: MemoryStoreInput,
+    precomputedVector?: Float32Array,
+  ): Promise<{ id: string; relFilePath: string; vector: Float32Array }> {
+    const now = new Date();
+    const isoNow = now.toISOString();
+
+    // Generate sequential ID
+    const id = await project.searchIndex.getNextSequentialId(input.type);
+    const slug = slugify(input.title);
+    const typeDir = knowledgeTypeDir(input.type);
+    const fileName = `${id}-${slug}.md`;
+    const relFilePath = join(typeDir, fileName);
+    const absFilePath = join(config.baseDir, relFilePath);
+
+    // Normalize tags to lowercase
+    const tags = (input.tags ?? []).map((t) => t.toLowerCase());
+
+    // Build connections for frontmatter
+    const connections = (input.connections ?? []).map((c) => ({
+      target: c.target,
+      type: c.type,
+      note: c.note,
+    }));
+
+    // Build frontmatter
+    const frontmatter: Record<string, unknown> = {
+      id,
+      title: input.title,
+      type: input.type,
+      tags,
+      created: isoNow.slice(0, 10),
+      updated: isoNow.slice(0, 10),
+      connections,
+    };
+
+    // Ensure directory exists
+    const dir = dirname(absFilePath);
+    mkdirSync(dir, { recursive: true });
+
+    const serialized = serializeMarkdown({
+      frontmatter,
+      body: input.content,
+    });
+    writeFileSync(absFilePath, serialized);
+
+    // Index in knowledge table
+    await project.searchIndex.indexKnowledge({
+      id,
+      title: input.title,
+      type: input.type,
+      filePath: relFilePath,
+      createdAt: isoNow,
+      updatedAt: isoNow,
+      accessCount: 0,
+      tags,
+    });
+
+    // Insert tags
+    if (tags.length > 0) {
+      await project.searchIndex.insertTags(id, tags);
+    }
+
+    // Also index in v1 memories table for search compatibility
+    const memoryObj: Memory = {
+      metadata: {
+        id,
+        title: input.title,
+        type: knowledgeToMemoryType(input.type) as Memory["metadata"]["type"],
+        tags,
+        importance: "medium",
+        createdAt: now.getTime(),
+        updatedAt: now.getTime(),
+        lastAccessedAt: now.getTime(),
+        source: "memory-store",
+      },
+      content: input.content,
+      filePath: relFilePath,
+    };
+    const vector = await indexMemoryWithEmbedding(
+      memoryObj,
+      project.searchIndex,
+      precomputedVector,
+    );
+
+    // Handle initial connections if provided
+    for (const conn of input.connections ?? []) {
+      const inverseType = getInverseType(conn.type);
+      // Insert forward connection
+      await project.searchIndex.insertConnection(
+        id,
+        conn.target,
+        conn.type,
+        conn.note,
+      );
+      // Insert inverse connection
+      await project.searchIndex.insertConnection(
+        conn.target,
+        id,
+        inverseType,
+        conn.note,
+      );
+      // Update target file's frontmatter with inverse connection
+      await updateFrontmatterConnections(
+        conn.target,
+        id,
+        inverseType,
+        conn.note,
+      );
+    }
+
+    return { id, relFilePath, vector };
   }
 
   /**
@@ -993,108 +1199,7 @@ export function createMemorySystem(
     // -- v2-lite tools --------------------------------------------------------
 
     async memoryStore(input: MemoryStoreInput): Promise<MemoryStoreOutput> {
-      const now = new Date();
-      const isoNow = now.toISOString();
-
-      // Generate sequential ID
-      const id = await project.searchIndex.getNextSequentialId(input.type);
-      const slug = slugify(input.title);
-      const typeDir = knowledgeTypeDir(input.type);
-      const fileName = `${id}-${slug}.md`;
-      const relFilePath = join(typeDir, fileName);
-      const absFilePath = join(config.baseDir, relFilePath);
-
-      // Normalize tags to lowercase
-      const tags = (input.tags ?? []).map((t) => t.toLowerCase());
-
-      // Build connections for frontmatter
-      const connections = (input.connections ?? []).map((c) => ({
-        target: c.target,
-        type: c.type,
-        note: c.note,
-      }));
-
-      // Build frontmatter
-      const frontmatter: Record<string, unknown> = {
-        id,
-        title: input.title,
-        type: input.type,
-        tags,
-        created: isoNow.slice(0, 10),
-        updated: isoNow.slice(0, 10),
-        connections,
-      };
-
-      // Ensure directory exists
-      const dir = dirname(absFilePath);
-      mkdirSync(dir, { recursive: true });
-
-      const serialized = serializeMarkdown({
-        frontmatter,
-        body: input.content,
-      });
-      writeFileSync(absFilePath, serialized);
-
-      // Index in knowledge table
-      await project.searchIndex.indexKnowledge({
-        id,
-        title: input.title,
-        type: input.type,
-        filePath: relFilePath,
-        createdAt: isoNow,
-        updatedAt: isoNow,
-        accessCount: 0,
-        tags,
-      });
-
-      // Insert tags
-      if (tags.length > 0) {
-        await project.searchIndex.insertTags(id, tags);
-      }
-
-      // Also index in v1 memories table for search compatibility
-      const memoryObj: Memory = {
-        metadata: {
-          id,
-          title: input.title,
-          type: knowledgeToMemoryType(input.type) as Memory["metadata"]["type"],
-          tags,
-          importance: "medium",
-          createdAt: now.getTime(),
-          updatedAt: now.getTime(),
-          lastAccessedAt: now.getTime(),
-          source: "memory-store",
-        },
-        content: input.content,
-        filePath: relFilePath,
-      };
-      await indexMemoryWithEmbedding(memoryObj, project.searchIndex);
-
-      // Handle initial connections if provided
-      for (const conn of input.connections ?? []) {
-        const inverseType = getInverseType(conn.type);
-        // Insert forward connection
-        await project.searchIndex.insertConnection(
-          id,
-          conn.target,
-          conn.type,
-          conn.note,
-        );
-        // Insert inverse connection
-        await project.searchIndex.insertConnection(
-          conn.target,
-          id,
-          inverseType,
-          conn.note,
-        );
-        // Update target file's frontmatter with inverse connection
-        await updateFrontmatterConnections(
-          conn.target,
-          id,
-          inverseType,
-          conn.note,
-        );
-      }
+      const { id, relFilePath, vector } = await writeKnowledgeEntry(input);
 
       // Connection discovery: find related entries
       let suggestedConnections: MemoryStoreOutput["suggested_connections"] = [];
@@ -1103,6 +1208,8 @@ export function createMemorySystem(
           `${input.title} ${input.content.slice(0, 100)}`,
           input.content,
           id,
+          5,
+          vector,
         );
       } catch {
         // Discovery is best-effort
@@ -1117,6 +1224,128 @@ export function createMemorySystem(
         suggested_connections: suggestedConnections,
         existing_tags: existingTags,
       };
+    },
+
+    async memoryStoreBatch(
+      inputs: MemoryStoreInput[],
+      options?: { onProgress?: (done: number, total: number) => void },
+    ): Promise<MemoryStoreBatchOutput> {
+      // 1. Validate everything first: a bad entry in the middle must not leave half a run behind.
+      inputs.forEach((input, index) => {
+        const problem = storeInputProblem(input);
+        if (problem) throw new Error(`entry ${index}: ${problem}`);
+      });
+
+      // 2. What the store already holds, by type + title. Content is read from the file only for a
+      //    title match, so a large store costs one index query, not one file read per entry.
+      const keyOf = (type: string, title: string) => `${type}\u0000${title}`;
+      const existing = new Map<
+        string,
+        Array<{ id: string; filePath: string; content?: string }>
+      >();
+      const storedIds = new Set<string>();
+      for (const entry of await project.searchIndex.getAllKnowledgeEntries()) {
+        const key = keyOf(entry.type, entry.title);
+        const list = existing.get(key) ?? [];
+        list.push({ id: entry.id, filePath: entry.filePath });
+        existing.set(key, list);
+        storedIds.add(entry.id);
+      }
+
+      // Every connection target must exist before the run. An entry of this batch cannot be a
+      // target: its id is assigned while writing, so the file cannot know it.
+      inputs.forEach((input, index) => {
+        for (const [n, c] of (input.connections ?? []).entries()) {
+          if (!storedIds.has(c.target)) {
+            throw new Error(
+              `entry ${index}: connection ${n}: target ${JSON.stringify(c.target)} is not in the project store (a connection can only point to an entry stored before the import)`,
+            );
+          }
+        }
+      });
+
+      const contentOf = (entry: { filePath: string; content?: string }) => {
+        if (entry.content === undefined) {
+          const abs = join(config.baseDir, entry.filePath);
+          entry.content = existsSync(abs)
+            ? parseMarkdown(readFileSync(abs, "utf-8")).body.trim()
+            : "";
+        }
+        return entry.content;
+      };
+
+      // 3. Decide per input: skip (already stored, or a repeat inside this batch) or store.
+      type Row = MemoryStoreBatchOutput["results"][number];
+      const results: Row[] = inputs.map((_, index) => ({
+        index,
+        status: "stored",
+        id: "",
+        file_path: "",
+      }));
+      const firstInBatch = new Map<string, number>();
+      const repeatOf = new Map<number, number>();
+      const toStore: number[] = [];
+      inputs.forEach((input, index) => {
+        const content = input.content.trim();
+        const match = (existing.get(keyOf(input.type, input.title)) ?? []).find(
+          (e) => contentOf(e) === content,
+        );
+        if (match) {
+          results[index] = {
+            index,
+            status: "skipped",
+            id: match.id,
+            file_path: match.filePath,
+          };
+          return;
+        }
+        const batchKey = `${keyOf(input.type, input.title)}\u0000${content}`;
+        const first = firstInBatch.get(batchKey);
+        if (first !== undefined) {
+          repeatOf.set(index, first);
+          return;
+        }
+        firstInBatch.set(batchKey, index);
+        toStore.push(index);
+      });
+
+      // 4. Embed a chunk in one model call, write it, report progress. Entries are written in input
+      //    order, so ids stay sequential per type; a run that dies keeps every finished entry.
+      for (let start = 0; start < toStore.length; start += STORE_BATCH_CHUNK) {
+        const chunk = toStore.slice(start, start + STORE_BATCH_CHUNK);
+        const vectors = await embedding.embedBatch(
+          chunk.map((i) => (inputs[i] as MemoryStoreInput).content),
+        );
+        for (const [n, i] of chunk.entries()) {
+          const written = await writeKnowledgeEntry(
+            inputs[i] as MemoryStoreInput,
+            vectors[n]?.vector,
+          );
+          results[i] = {
+            index: i,
+            status: "stored",
+            id: written.id,
+            file_path: written.relFilePath,
+          };
+        }
+        options?.onProgress?.(
+          Math.min(start + chunk.length, toStore.length),
+          toStore.length,
+        );
+      }
+
+      for (const [index, first] of repeatOf) {
+        const original = results[first] as Row;
+        results[index] = {
+          index,
+          status: "skipped",
+          id: original.id,
+          file_path: original.file_path,
+        };
+      }
+
+      const stored = results.filter((r) => r.status === "stored").length;
+      return { stored, skipped: results.length - stored, results };
     },
 
     async memoryConnect(

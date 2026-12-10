@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { buildExtensionDispatch } from "./extensions/tool-registry.ts";
 import { createMemorySystem } from "./index.ts";
-import type { MemorySystem } from "./index.ts";
+import type { MemoryStoreInput, MemorySystem } from "./index.ts";
 import { migrateDiscoverConnections } from "./migration/discover-connections.ts";
 import { migrateNamespaceTags } from "./migration/namespace-tags.ts";
 import { migrateSplitFiles } from "./migration/split-files.ts";
@@ -101,6 +101,30 @@ function requireFlag(flags: Record<string, string>, name: string): string {
 }
 
 /**
+ * Write a line to stdout completely, also into a pipe (#29). Once the embedding runtime is loaded,
+ * stdout is non-blocking: console.log wrote what fit into the 64 KiB pipe buffer and silently
+ * dropped the rest, so a large search answer arrived as broken JSON. This writes synchronously and
+ * waits briefly whenever the pipe is full (EAGAIN) until the reader has caught up.
+ */
+function printOut(text: string): void {
+  const buf = Buffer.from(`${text}\n`);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  let offset = 0;
+  while (offset < buf.length) {
+    try {
+      offset += writeSync(1, buf, offset, buf.length - offset);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // Leser hat die Pipe geschlossen (`| head`, `| true`): die Arbeit ist getan, nur niemand liest
+      // mehr. Still aufhören statt Exit 1, sonst wiederholt ein Agent ein erfolgreiches `store`.
+      if (code === "EPIPE") return;
+      if (code !== "EAGAIN") throw error;
+      Atomics.wait(pause, 0, 0, 5);
+    }
+  }
+}
+
+/**
  * Print a command's result: pretty JSON by default, one line with --quiet. An agent reading a long
  * JSON answer (plus a warning on stderr) took a successful `store` for a failure. A result that
  * reports `success: false` is always printed in full, so --quiet never hides a failure.
@@ -116,7 +140,7 @@ function report(
     "success" in result &&
     result.success === false;
   const quiet = flags.quiet === "true" && !failed;
-  console.log(quiet ? quietLine : JSON.stringify(result, null, 2));
+  printOut(quiet ? quietLine : JSON.stringify(result, null, 2));
 }
 
 /**
@@ -137,6 +161,48 @@ function refuseNestedStore(what: string, storeDir: string): void {
 function indexOwner(sqlitePath: string): string {
   const dir = dirname(sqlitePath);
   return basename(dir) === ".index" ? dirname(dir) : dir;
+}
+
+/**
+ * Read the files for `import`: each must hold a JSON array of store inputs. Everything is read and
+ * checked here, before the memory system starts, so a typo in file 3 writes nothing from file 1.
+ * Entry checks (type, title, content, connections and their targets) run in memoryStoreBatch,
+ * before it writes anything; it names the bad entry.
+ */
+function readImportFiles(
+  files: string[],
+): Array<{ file: string; index: number; input: MemoryStoreInput }> {
+  if (files.length === 0) {
+    console.error(
+      "Missing file: import <file.json> [<file.json> ...] (each a JSON array of {type, title, tags?, content})",
+    );
+    process.exit(1);
+  }
+  const rows: Array<{ file: string; index: number; input: MemoryStoreInput }> =
+    [];
+  for (const file of files) {
+    if (!existsSync(file)) {
+      console.error(`import: ${file} does not exist`);
+      process.exit(1);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, "utf-8"));
+    } catch (error) {
+      console.error(
+        `import: ${file} is not valid JSON (${(error as Error).message})`,
+      );
+      process.exit(1);
+    }
+    if (!Array.isArray(parsed)) {
+      console.error(`import: ${file} must hold a JSON array of entries`);
+      process.exit(1);
+    }
+    parsed.forEach((input, index) => {
+      rows.push({ file, index, input: input as MemoryStoreInput });
+    });
+  }
+  return rows;
 }
 
 async function initSystem(
@@ -203,7 +269,7 @@ async function main(): Promise<void> {
   const { command, positionals, flags } = parseArgs(process.argv.slice(2));
 
   if (!command || command === "help") {
-    console.log(`agent-memory — Persistent memory for AI agents
+    printOut(`agent-memory — Persistent memory for AI agents
 
 Commands:
   note           Save a note to memory
@@ -213,6 +279,8 @@ Commands:
   forget         Delete one id, or the entries containing the query as a phrase (entry: 1, topic: up to 10)
   commit         Git commit pending changes
   store          Create individual knowledge file (v2-lite)
+  import         Store many entries from JSON files in one run: import <file.json> [...]
+                 (each file: array of {type, title, tags?, content}; entries already stored are skipped)
   connect        Create bidirectional connection (v2-lite)
   traverse       Navigate knowledge network (v2-lite)
   rebuild-index  Rebuild search index from markdown files (re-embeds all)
@@ -236,6 +304,7 @@ Examples:
   agent-memory read --path "semantic/abc123.md"
   agent-memory update --path "semantic/abc123.md" --content "Nachtrag" --reason "Ergaenzung" --mode append
   agent-memory store --title "Webhook statt Polling" --type decision --content "..."
+  agent-memory import entries-1.json entries-2.json --quiet
   agent-memory connect --source dec-001 --target inc-001 --type related
   agent-memory traverse --start dec-001 --direction both
   agent-memory commit --message "Session notes" --type consolidate
@@ -258,17 +327,17 @@ Examples:
     switch (step) {
       case "split-files": {
         const results = migrateSplitFiles(baseDir);
-        console.log(JSON.stringify(results, null, 2));
+        printOut(JSON.stringify(results, null, 2));
         break;
       }
       case "namespace-tags": {
         const results = migrateNamespaceTags(baseDir);
-        console.log(JSON.stringify(results, null, 2));
+        printOut(JSON.stringify(results, null, 2));
         break;
       }
       case "discover-connections": {
         const results = await migrateDiscoverConnections(baseDir);
-        console.log(JSON.stringify(results, null, 2));
+        printOut(JSON.stringify(results, null, 2));
         break;
       }
       default:
@@ -315,7 +384,7 @@ Examples:
             : undefined,
           connected_to: flags["connected-to"] ?? flags.connected_to,
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -323,7 +392,7 @@ Examples:
         const result = await system.read({
           path: requireFlag(flags, "path"),
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -369,7 +438,7 @@ Examples:
           scope,
           confirm: flags.confirm === "true",
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -383,7 +452,7 @@ Examples:
             | "consolidate"
             | "archive",
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -403,6 +472,49 @@ Examples:
             : undefined,
         });
         report(flags, result, `stored ${result.id} ${result.file_path}`);
+        break;
+      }
+
+      case "import": {
+        const rows = readImportFiles(positionals);
+        let result: Awaited<ReturnType<MemorySystem["memoryStoreBatch"]>>;
+        try {
+          result = await system.memoryStoreBatch(
+            rows.map((r) => r.input),
+            {
+              onProgress: (done, total) =>
+                console.error(`[agent-memory] import: ${done}/${total} stored`),
+            },
+          );
+        } catch (error) {
+          // memoryStoreBatch says "entry <n>" for the whole list; name the file and its own index.
+          const message = (error as Error).message;
+          const m = /^entry (\d+): (.*)$/s.exec(message);
+          const row = m ? rows[Number(m[1])] : undefined;
+          console.error(
+            row
+              ? `import: ${row.file} entry ${row.index}: ${m?.[2]}`
+              : `import: ${message}`,
+          );
+          process.exitCode = 1;
+          break;
+        }
+        const output = {
+          stored: result.stored,
+          skipped: result.skipped,
+          results: result.results.map((r) => ({
+            file: rows[r.index]?.file,
+            index: rows[r.index]?.index,
+            status: r.status,
+            id: r.id,
+            file_path: r.file_path,
+          })),
+        };
+        report(
+          flags,
+          output,
+          `imported ${result.stored} stored, ${result.skipped} skipped`,
+        );
         break;
       }
 
@@ -435,7 +547,7 @@ Examples:
             | "both",
           depth: numberFlag(flags, "depth", "positive-int"),
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -445,7 +557,7 @@ Examples:
         console.error(
           `Rebuild complete: ${result.totalDocuments} docs, ${result.totalEmbeddings} embeddings, ${result.knowledgeEntries} knowledge entries (${(result.elapsed / 1000).toFixed(1)}s)`,
         );
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -453,7 +565,7 @@ Examples:
         const result = await system.consolidate({
           dryRun: flags["dry-run"] === "true",
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -475,14 +587,14 @@ Examples:
           maxAgeDays: maxAge,
           minAccessCount: minAccess,
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
       case "extensions": {
         const sub = positionals[0];
         if (sub === "list") {
-          console.log(JSON.stringify(system.listExtensions(), null, 2));
+          printOut(JSON.stringify(system.listExtensions(), null, 2));
         } else if (sub === "install") {
           const name = positionals[1];
           if (!name) {
@@ -503,14 +615,14 @@ Examples:
           const name = positionals[1];
           if (!name) {
             // No name → list all with installed state.
-            console.log(JSON.stringify(system.listExtensions(), null, 2));
+            printOut(JSON.stringify(system.listExtensions(), null, 2));
           } else {
             const status = system.extensionStatus(name);
             if (!status) {
               console.error(`Unknown extension: ${name}`);
               process.exit(1);
             }
-            console.log(JSON.stringify(status, null, 2));
+            printOut(JSON.stringify(status, null, 2));
           }
         } else {
           console.error(
@@ -529,7 +641,7 @@ Examples:
         const handler = dispatch.get(command);
         if (handler) {
           const result = await handler(flags);
-          console.log(JSON.stringify(result, null, 2));
+          printOut(JSON.stringify(result, null, 2));
           break;
         }
         console.error(
@@ -551,4 +663,22 @@ Examples:
   }
 }
 
-main();
+/**
+ * End the run as soon as the work is done. Left to itself the process lingered about 4 s after
+ * printing (the embedding runtime winds down its threads), which made every call ~9 s instead of
+ * ~5 s. Exiting must not cut the output: stdout is drained first, so a large answer read through
+ * a pipe arrives complete.
+ */
+async function drainAndExit(): Promise<never> {
+  await new Promise<void>((resolve) => {
+    if (process.stdout.write("", () => resolve())) return;
+    process.stdout.once("drain", () => resolve());
+  });
+  process.exit(process.exitCode ?? 0);
+}
+
+main().then(drainAndExit, (error) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+  return drainAndExit();
+});
