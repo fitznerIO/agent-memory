@@ -114,7 +114,11 @@ function printOut(text: string): void {
     try {
       offset += writeSync(1, buf, offset, buf.length - offset);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      // Leser hat die Pipe geschlossen (`| head`, `| true`): die Arbeit ist getan, nur niemand liest
+      // mehr. Still aufhören statt Exit 1, sonst wiederholt ein Agent ein erfolgreiches `store`.
+      if (code === "EPIPE") return;
+      if (code !== "EAGAIN") throw error;
       Atomics.wait(pause, 0, 0, 5);
     }
   }
@@ -162,7 +166,8 @@ function indexOwner(sqlitePath: string): string {
 /**
  * Read the files for `import`: each must hold a JSON array of store inputs. Everything is read and
  * checked here, before the memory system starts, so a typo in file 3 writes nothing from file 1.
- * Entry checks (type, title, content) run again in memoryStoreBatch, which names the bad entry.
+ * Entry checks (type, title, content, connections and their targets) run in memoryStoreBatch,
+ * before it writes anything; it names the bad entry.
  */
 function readImportFiles(
   files: string[],
@@ -272,7 +277,8 @@ async function main(
 
 Commands:
   note           Save a note to memory
-  search         Hybrid search across all memories
+  search         Hybrid search across all memories; filters: --type a,b --tags x
+                 --since/--until YYYY-MM-DD --sort date|score (--query optional with a filter)
   read           Read a specific memory file
   update         Update memory content (--mode replace|append, default: replace)
   forget         Delete one id, or the entries containing the query as a phrase (entry: 1, topic: up to 10)
@@ -300,6 +306,8 @@ Global flags:
 Examples:
   agent-memory note --content "User prefers TypeScript" --type semantic --importance medium
   agent-memory search --query "TypeScript preferences" --limit 5
+  agent-memory search --type session --tags tagesplan --limit 1   # newest session tagged tagesplan
+  agent-memory search --type decision --since 2026-12-01          # all decisions since that day
   agent-memory read --path "semantic/abc123.md"
   agent-memory update --path "semantic/abc123.md" --content "Nachtrag" --reason "Ergaenzung" --mode append
   agent-memory store --title "Webhook statt Polling" --type decision --content "..."
@@ -374,15 +382,84 @@ Examples:
       }
 
       case "search": {
-        const result = await system.search({
-          query: requireFlag(flags, "query"),
-          limit: numberFlag(flags, "limit", "positive-int", MAX_SEARCH_LIMIT),
-          minScore: numberFlag(flags, "min-score", "score"),
-          tags: flags.tags
-            ? flags.tags.split(",").map((t) => t.trim())
-            : undefined,
-          connected_to: flags["connected-to"] ?? flags.connected_to,
-        });
+        const listFlag = (name: string) =>
+          flags[name]
+            ? flags[name]
+                .split(",")
+                .map((t) => t.trim())
+                .filter(Boolean)
+            : undefined;
+        const types = listFlag("type");
+        const hasFilter =
+          types !== undefined ||
+          flags.tags !== undefined ||
+          flags.since !== undefined ||
+          flags.until !== undefined ||
+          (flags["connected-to"] ?? flags.connected_to) !== undefined;
+        // Without a filter --query stays required (an empty call must not list the store).
+        const query =
+          flags.query !== undefined || !hasFilter
+            ? requireFlag(flags, "query")
+            : undefined;
+        for (const name of ["since", "until"] as const) {
+          const v = flags[name];
+          if (
+            v !== undefined &&
+            (valuelessFlags.has(name) || !/^\d{4}-\d{2}-\d{2}$/.test(v))
+          ) {
+            console.error(
+              `Invalid --${name}: ${v} (expected a date as YYYY-MM-DD)`,
+            );
+            process.exit(1);
+          }
+        }
+        const sort = flags.sort;
+        if (sort !== undefined && sort !== "date" && sort !== "score") {
+          console.error(`Invalid --sort: ${sort} (expected date or score)`);
+          process.exit(1);
+        }
+        if (
+          flags.type !== undefined &&
+          (valuelessFlags.has("type") || !types?.length)
+        ) {
+          console.error("Missing value for --type");
+          process.exit(1);
+        }
+        // Leere Shell-Variable: `--tags` ohne Wert oder `--tags ""` filterte sonst nach "true" bzw. gar nicht.
+        if (
+          flags.tags !== undefined &&
+          (valuelessFlags.has("tags") ||
+            !flags.tags.split(",").some((t) => t.trim()))
+        ) {
+          console.error("Missing value for --tags");
+          process.exit(1);
+        }
+        let result: Awaited<ReturnType<MemorySystem["search"]>>;
+        try {
+          result = await system.search({
+            query,
+            types,
+            since: flags.since,
+            until: flags.until,
+            sort: sort as "date" | "score" | undefined,
+            limit: numberFlag(flags, "limit", "positive-int", MAX_SEARCH_LIMIT),
+            minScore: numberFlag(flags, "min-score", "score"),
+            tags: flags.tags
+              ? flags.tags
+                  .split(",")
+                  .map((t) => t.trim())
+                  .filter(Boolean)
+              : undefined,
+            connected_to: flags["connected-to"] ?? flags.connected_to,
+          });
+        } catch (error) {
+          // Bad --type or date reaches here; name the flag the way the user typed it.
+          const message = (error as Error).message
+            .replace(/^Unknown type:/, "Invalid --type:")
+            .replace(/^Invalid (since|until):/, "Invalid --$1:");
+          console.error(message);
+          process.exit(1);
+        }
         printOut(JSON.stringify(result, null, 2));
         break;
       }
