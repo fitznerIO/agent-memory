@@ -1700,10 +1700,7 @@ export function createMemorySystem(
     async rebuildIndex(): Promise<RebuildIndexOutput> {
       const startTime = Date.now();
 
-      // 1. Clear all index data
-      project.searchIndex.resetAll();
-
-      // 2. Walk all markdown files from disk
+      // 1. Walk all markdown files from disk
       const allMemories = await project.store.list();
 
       let totalEmbeddings = 0;
@@ -1754,6 +1751,10 @@ export function createMemorySystem(
           }
         }
       }
+
+      // 2. Clear all index data — erst jetzt, nach dem Einbetten (#15 bettet alles vorab ein): sonst
+      // stand der Index die ganze Einbettungszeit leer, und ein Abbruch ließ ihn leer zurück.
+      project.searchIndex.resetAll();
 
       for (const [index, item] of normalized.entries()) {
         const memory = item.raw;
