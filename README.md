@@ -407,6 +407,14 @@ bun run cli -- commit --message "Session notes" --type consolidate
 bun run cli -- store --title "Webhook statt Polling" --type decision \
   --content "We switched to webhooks because..." --tags "tech/api,patterns/integration"
 
+# Store many entries in one run (model loads once, contents are embedded in batches)
+# Each file: a JSON array of {"type", "title", "tags"?, "content", "connections"?}.
+# All files are checked before anything is written, connections included: each needs a known
+# type and a target that is already in the store (not an entry of the same import).
+# An entry the store already holds (same type, title and content) is skipped, so a broken
+# run can simply be started again.
+bun run cli -- import entries-1.json entries-2.json --quiet   # → imported 445 stored, 0 skipped
+
 # Connect two entries
 bun run cli -- connect --source dec-001 --target inc-001 --type related --note "Related incident"
 
@@ -435,7 +443,7 @@ Global flags:
 --global-dir <path>   Global memory directory (default: ~/.agent-memory)
 --no-global           Disable global store
 --global              Route writes to global store
---quiet               One line instead of JSON for note, store, update, connect
+--quiet               One line instead of JSON for note, store, update, connect, import
 ```
 
 Search filters (combine with AND; `--query` is optional once a filter is given):
