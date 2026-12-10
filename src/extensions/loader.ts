@@ -41,6 +41,15 @@ const defaultLogger: Logger = {
   error: (m) => console.error(`[ext] ERROR ${m}`),
 };
 
+/** SQLite refused a write because another connection holds the lock. */
+function isBusy(error: unknown): boolean {
+  const e = error as { code?: string; message?: string };
+  return (
+    e?.code === "SQLITE_BUSY" ||
+    /database is locked/i.test(String(e?.message ?? ""))
+  );
+}
+
 /**
  * Startup discovery + loading of installed extensions (§6.1).
  *
@@ -59,7 +68,16 @@ export async function loadExtensions(
 
   // Ensure the registry table exists (§5.1). Idempotent.
   db.run(EXTENSIONS_TABLE_SQL);
-  migrateExtensionsTable(db);
+  // Migration und Nachtragen der Typen sind Schreibzugriffe. Hält gerade ein anderer Prozess die
+  // Schreibsperre, holt ein späterer Start sie nach, statt auch einen lesenden Befehl scheitern zu
+  // lassen ("database is locked": der Index setzt kein busy_timeout).
+  let typesColumn = true;
+  try {
+    migrateExtensionsTable(db);
+  } catch (error) {
+    if (!isBusy(error)) throw error;
+    typesColumn = false;
+  }
 
   const registered = db.all<RegisteredExtension>("SELECT * FROM extensions");
   const loaded: LoadedExtension[] = [];
@@ -103,11 +121,15 @@ export async function loadExtensions(
     //    Only when they changed: a write on every start fails with "database is locked" while
     //    another process writes, and read-only commands would fail with it.
     const declared = JSON.stringify(ext.knowledgeTypes ?? []);
-    if (row.knowledge_types !== declared) {
-      db.run("UPDATE extensions SET knowledge_types = ? WHERE name = ?", [
-        declared,
-        ext.name,
-      ]);
+    if (typesColumn && row.knowledge_types !== declared) {
+      try {
+        db.run("UPDATE extensions SET knowledge_types = ? WHERE name = ?", [
+          declared,
+          ext.name,
+        ]);
+      } catch (error) {
+        if (!isBusy(error)) throw error;
+      }
     }
   }
 

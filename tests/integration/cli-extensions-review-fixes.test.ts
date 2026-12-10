@@ -169,6 +169,51 @@ describe("plain CLI on a store with a private extension (#38 review)", () => {
   );
 
   test(
+    "the first start after the upgrade works while another process holds the write lock",
+    () => {
+      // Ein Store von main hat die Spalte knowledge_types noch nicht. Die Migration darf eine
+      // lesende Operation nicht scheitern lassen, wenn gerade ein anderer Prozess schreibt.
+      const db = new Database(join(project, INDEX));
+      db.run("ALTER TABLE extensions DROP COLUMN knowledge_types");
+      db.close();
+      const lock = new Database(join(project, INDEX));
+      try {
+        lock.run("BEGIN IMMEDIATE");
+        lock.run("UPDATE extensions SET config = config");
+        const result = run(START, ["search", "--query", "deploy"]);
+        expect(result.stderr).not.toContain("database is locked");
+        expect(result.exitCode).toBe(0);
+      } finally {
+        lock.run("ROLLBACK");
+        lock.close();
+      }
+      // Ohne Sperre holt der nächste Start die Migration nach.
+      ok(START, ["search", "--query", "deploy"]);
+      const columns = rows("PRAGMA table_info(extensions)") as Array<{
+        name: string;
+      }>;
+      expect(columns.some((c) => c.name === "knowledge_types")).toBe(true);
+
+      // Spalte da, aber leer (Zeile von vor der Spalte): das Nachtragen darf ebenfalls warten.
+      const db2 = new Database(join(project, INDEX));
+      db2.run("UPDATE extensions SET knowledge_types = NULL");
+      db2.close();
+      const lock2 = new Database(join(project, INDEX));
+      try {
+        lock2.run("BEGIN IMMEDIATE");
+        lock2.run("UPDATE extensions SET config = config");
+        const again = run(START, ["search", "--query", "deploy"]);
+        expect(again.stderr).not.toContain("database is locked");
+        expect(again.exitCode).toBe(0);
+      } finally {
+        lock2.run("ROLLBACK");
+        lock2.close();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "after uninstall, rebuild-index stops before touching the index",
     () => {
       ok(START, ["notelog_add", "--text", "Second deploy"]);
