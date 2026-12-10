@@ -380,6 +380,14 @@ bun run cli -- search --query "TypeScript preferences" --limit 5
 # Search with tags and graph filters
 bun run cli -- search --query "API integration" --tags "tech/api" --connected-to dec-001
 
+# Filter without a query: newest first, no model load (default limit 10)
+bun run cli -- search --type session --tags tagesplan --limit 1      # newest session tagged "tagesplan"
+bun run cli -- search --type decision --since 2026-12-01             # all decisions created since that day
+bun run cli -- search --type decision,incident --since 2026-11-01 --until 2026-11-30
+
+# A query, ordered by date instead of score
+bun run cli -- search --query "webhook" --sort date
+
 # Read a specific memory
 bun run cli -- read --path "semantic/abc123.md"
 
@@ -437,6 +445,25 @@ Global flags:
 --global              Route writes to global store
 --quiet               One line instead of JSON for note, store, update, connect, import
 ```
+
+Search filters (combine with AND; `--query` is optional once a filter is given):
+
+```
+--type <a,b>          Knowledge types (decision, incident, entity, pattern, workflow, note, session, or an
+                      extension type); any of them
+--tags <a,b>          Tags, hierarchical ("tech" matches "tech/ai"); any of them
+--since <YYYY-MM-DD>  Created on or after this day
+--until <YYYY-MM-DD>  Created on or before this day
+--sort date|score     Default: score with a query, date (newest created first) without one. With a query,
+                      date orders the best 5 × limit matches by date
+```
+
+Every result of an entry in the knowledge graph also carries `knowledgeType` (e.g. `decision`) and `created`
+(`YYYY-MM-DD`). `type` keeps its meaning: the memory type (`semantic`, `episodic`, `procedural`).
+
+`--type`, `--since`, `--until` and `--sort date` read the knowledge graph, so they apply to entries written
+with `store` (or `import`, or an extension). A session note written with `note` has no knowledge type and no
+created date there: these filters leave it out, and `--sort date` puts it after every dated hit.
 
 ### Example output
 

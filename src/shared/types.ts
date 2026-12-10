@@ -105,12 +105,21 @@ export interface MemoryNoteOutput {
 }
 
 export interface MemorySearchInput {
-  query: string;
+  /** Optional: without a query the search only filters (needs at least one filter). */
+  query?: string;
   type?: MemoryType | "all";
   limit?: number;
   minScore?: number;
   tags?: string[]; // v2-lite: namespace tag filter (hierarchical: "tech/" matches "tech/ai/...")
   connected_to?: string; // v2-lite: only entries connected to this ID
+  /** Knowledge types to keep (decision, session, …); any of them. */
+  types?: string[];
+  /** YYYY-MM-DD, inclusive, compared with the entry's created date. */
+  since?: string;
+  /** YYYY-MM-DD, inclusive, compared with the entry's created date. */
+  until?: string;
+  /** "score" (default with a query) or "date" (newest created first; default without a query). */
+  sort?: "score" | "date";
 }
 
 export interface MemorySearchOutput {
@@ -130,6 +139,10 @@ export interface MemorySearchOutput {
      */
     exactMatch: boolean;
     type: string;
+    /** The knowledge type (decision, session, …) for entries in the knowledge table. */
+    knowledgeType?: string;
+    /** Created date (YYYY-MM-DD) for entries in the knowledge table. */
+    created?: string;
     lastAccessed: string;
     storeSource: StoreSource;
     id?: string; // v2-lite
