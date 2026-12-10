@@ -1730,9 +1730,6 @@ export function createMemorySystem(
         );
       }
 
-      // 2. Clear all index data
-      project.searchIndex.resetAll();
-
       let totalEmbeddings = 0;
       let knowledgeEntries = 0;
 
