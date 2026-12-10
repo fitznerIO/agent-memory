@@ -24,7 +24,11 @@
       "types": "./dist/index.d.ts",
       "default": "./src/index.ts"
     },
-    "./cli": "./src/cli.ts"
+    "./cli": {
+      "bun": "./src/cli.ts",
+      "types": "./dist/cli.d.ts",
+      "default": "./src/cli.ts"
+    }
   },
   "files": [
     "src/",

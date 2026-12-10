@@ -116,7 +116,7 @@ describe("runCli with private extensions", () => {
     const pkg = JSON.parse(
       readFileSync(join(WORKTREE, "package.json"), "utf8"),
     );
-    expect(pkg.exports?.["./cli"]).toBe("./src/cli.ts");
+    expect(pkg.exports?.["./cli"]?.bun).toBe("./src/cli.ts");
   });
 
   test(

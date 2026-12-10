@@ -353,9 +353,16 @@ function asciiDigits(digits: string): string {
  * Digits of any script count ("note #١٣٠" → "note-130"). Anything else is text, "gpt-5" included.
  * `whole` is true when the query, stripped of surrounding punctuation, is exactly one id.
  */
-function findIdTokens(query: string): { ids: string[]; whole: boolean } {
-  const prefixes = getRegisteredKnowledgeTypes()
-    .map((t) => getIdPrefix(t))
+function findIdTokens(
+  query: string,
+  extraPrefixes: Iterable<string> = [],
+): { ids: string[]; whole: boolean } {
+  const prefixes = [
+    ...new Set([
+      ...getRegisteredKnowledgeTypes().map((t) => getIdPrefix(t)),
+      ...extraPrefixes,
+    ]),
+  ]
     .sort((a, b) => b.length - a.length)
     .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const sep = `${NON_WORD}*`;
@@ -982,7 +989,18 @@ export function createMemorySystem(
       // while the entry meant stayed. Exactly one id — case, any separator between its parts, and
       // punctuation around it such as [[…]] or "." ignored — is looked up as that id; if no entry
       // has it, nothing is deleted. Several ids, or an id inside a sentence, are refused.
-      const { ids, whole } = findIdTokens(input.query.normalize("NFC"));
+      // Auch Präfixe von Ids, die schon im Index stehen: das normale CLI kennt die Präfixe einer
+      // privaten Erweiterung nicht, und "log-001" würde sonst als Text die Einträge treffen, die
+      // log-001 zitieren (Review von #38, die Klasse von #24).
+      const indexedPrefixes = new Set<string>();
+      for (const e of await project.searchIndex.getAllKnowledgeEntries()) {
+        const m = /^([a-z][a-z0-9_]*)-\d+$/.exec(e.id);
+        if (m?.[1]) indexedPrefixes.add(m[1]);
+      }
+      const { ids, whole } = findIdTokens(
+        input.query.normalize("NFC"),
+        indexedPrefixes,
+      );
       if (ids.length > 0 && !whole) {
         return {
           success: false,
@@ -1390,11 +1408,38 @@ export function createMemorySystem(
     async rebuildIndex(): Promise<RebuildIndexOutput> {
       const startTime = Date.now();
 
-      // 1. Clear all index data
-      project.searchIndex.resetAll();
-
-      // 2. Walk all markdown files from disk
+      // 1. Walk all markdown files from disk
       const allMemories = await project.store.list();
+
+      // Vor dem Zurücksetzen prüfen: eine Datei mit einem Typ, den dieser Prozess nicht kennt (die
+      // Erweiterung ist nicht geladen oder deinstalliert), scheiterte sonst NACH resetAll und ließ
+      // einen halb leeren Index zurück. Dann lieber gar nichts anfassen (Review von #38).
+      const knownTypes = new Set<string>([
+        ...getRegisteredKnowledgeTypes(),
+        "core",
+        "semantic",
+        "episodic",
+        "procedural",
+      ]);
+      const unknown = new Map<string, number>();
+      for (const memory of allMemories) {
+        const rawType = (memory.metadata as unknown as Record<string, unknown>)
+          .type;
+        if (typeof rawType === "string" && !knownTypes.has(rawType)) {
+          unknown.set(rawType, (unknown.get(rawType) ?? 0) + 1);
+        }
+      }
+      if (unknown.size > 0) {
+        const list = [...unknown]
+          .map(([type, n]) => `${type} (${n} ${n === 1 ? "file" : "files"})`)
+          .join(", ");
+        throw new Error(
+          `rebuild-index stopped before changing anything: unknown entry types ${list}. They belong to an extension this process does not load. Run rebuild-index through the start file that loads it (runCli with { extensions }), or install the extension again.`,
+        );
+      }
+
+      // 2. Clear all index data
+      project.searchIndex.resetAll();
 
       let totalEmbeddings = 0;
       let knowledgeEntries = 0;

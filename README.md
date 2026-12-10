@@ -378,7 +378,9 @@ await runCli(process.argv.slice(2), { extensions: [myExtension] });
 `bun memory.ts …` then takes every command and flag of `agent-memory`, and `myExtension` is available like a
 built-in one (`extensions install`, its tools as subcommands, `extensions uninstall`). There is no folder scanning and
 no dynamic import: the start file names its extensions in code. The normal `agent-memory` command keeps working on the
-same store; it just does not know the private extension. A working example is in
+same store; it just does not know the private extension: it does not list it or its tools, and its `rebuild-index`
+stops without changing anything while the store holds entries of a type it does not know (run `bun memory.ts
+rebuild-index` instead). `forget --query log-001` still deletes exactly that entry. A working example is in
 [`examples/private-extension/`](examples/private-extension/).
 
 ## CLI
