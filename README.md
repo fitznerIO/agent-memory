@@ -452,6 +452,10 @@ Search filters (combine with AND; `--query` is optional once a filter is given):
 Every result of an entry in the knowledge graph also carries `knowledgeType` (e.g. `decision`) and `created`
 (`YYYY-MM-DD`). `type` keeps its meaning: the memory type (`semantic`, `episodic`, `procedural`).
 
+`--type`, `--since`, `--until` and `--sort date` read the knowledge graph, so they apply to entries written
+with `store` (or `import`, or an extension). A session note written with `note` has no knowledge type and no
+created date there: these filters leave it out, and `--sort date` puts it after every dated hit.
+
 ### Example output
 
 ```json

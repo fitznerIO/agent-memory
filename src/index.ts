@@ -680,6 +680,9 @@ export function createMemorySystem(
       // Build filter sets; an entry must pass each one that is set. Both stores number their ids
       // on their own (dec-001 can be in each), so the sets hold store + id, never a bare id.
       const keyOf = (store: StoreSource, id: string) => `${store}:${id}`;
+      // Index des Stores, aus dem ein Treffer stammt: Zugriffe zählen dort, nicht im Projekt-Store.
+      const indexOf = (store: StoreSource) =>
+        store === "global" && global ? global.searchIndex : project.searchIndex;
       const filters: Set<string>[] = [];
       if (hasTags) {
         const tags = input.tags as string[];
@@ -772,7 +775,7 @@ export function createMemorySystem(
         // Same access tracking as a search with a query (#11 is undecided; unchanged here).
         for (const r of page) {
           try {
-            await project.searchIndex.updateAccessTracking(r.id);
+            await indexOf(r.storeSource).updateAccessTracking(r.id);
           } catch {
             // Best-effort
           }
@@ -785,7 +788,8 @@ export function createMemorySystem(
 
       // A filtered search keeps its larger pool (limit * 5 → limit * 15 per channel), so its
       // entries keep the scores they always had.
-      const fetchLimit = allowKeys ? limit * 5 : limit;
+      // --sort date takes the newest hits of a larger pool, so it needs that pool too.
+      const fetchLimit = allowKeys || sort === "date" ? limit * 5 : limit;
       const hybridOptions = {
         limit: fetchLimit,
         minScore: input.minScore ?? 0.3,
@@ -813,6 +817,22 @@ export function createMemorySystem(
         );
       } else {
         rawResults = projectResults;
+      }
+
+      // --sort date: the same hits, newest created first. Sorted before the limit cuts, or the
+      // newest hit can be cut off for an older one with a better score.
+      if (sort === "date") {
+        const createdOf = new Map(
+          entries.map((e) => [keyOf(e.storeSource, e.id), e.createdAt]),
+        );
+        const createdAt = (r: SearchResult) =>
+          createdOf.get(keyOf(r.storeSource, r.memory.metadata.id)) ?? "";
+        rawResults = [...rawResults].sort((a, b) =>
+          byCreatedDesc(
+            { createdAt: createdAt(a), id: a.memory.metadata.id },
+            { createdAt: createdAt(b), id: b.memory.metadata.id },
+          ),
+        );
       }
 
       const finalResults = rawResults.slice(0, limit);
@@ -849,26 +869,11 @@ export function createMemorySystem(
         }),
       );
 
-      // --sort date: the same hits, newest created first.
-      if (sort === "date") {
-        const createdOf = new Map(
-          entries.map((e) => [keyOf(e.storeSource, e.id), e.createdAt]),
-        );
-        const createdAt = (r: { storeSource: StoreSource; id: string }) =>
-          createdOf.get(keyOf(r.storeSource, r.id)) ?? "";
-        enrichedResults.sort((a, b) =>
-          byCreatedDesc(
-            { createdAt: createdAt(a), id: a.id },
-            { createdAt: createdAt(b), id: b.id },
-          ),
-        );
-      }
-
       // Access tracking: update last_accessed and access_count for returned results
       for (const r of enrichedResults) {
         if (r.id) {
           try {
-            await project.searchIndex.updateAccessTracking(r.id);
+            await indexOf(r.storeSource).updateAccessTracking(r.id);
           } catch {
             // Best-effort
           }

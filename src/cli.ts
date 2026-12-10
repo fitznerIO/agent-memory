@@ -352,6 +352,11 @@ Examples:
           console.error("Missing value for --type");
           process.exit(1);
         }
+        // Leere Shell-Variable: `--tags` ohne Wert filterte sonst nach dem Tag "true".
+        if (flags.tags !== undefined && valuelessFlags.has("tags")) {
+          console.error("Missing value for --tags");
+          process.exit(1);
+        }
         let result: Awaited<ReturnType<MemorySystem["search"]>>;
         try {
           result = await system.search({
