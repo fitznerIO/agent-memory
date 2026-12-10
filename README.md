@@ -446,7 +446,8 @@ Search filters (combine with AND; `--query` is optional once a filter is given):
 --tags <a,b>          Tags, hierarchical ("tech" matches "tech/ai"); any of them
 --since <YYYY-MM-DD>  Created on or after this day
 --until <YYYY-MM-DD>  Created on or before this day
---sort date|score     Default: score with a query, date (newest created first) without one
+--sort date|score     Default: score with a query, date (newest created first) without one. With a query,
+                      date orders the best 5 × limit matches by date
 ```
 
 Every result of an entry in the knowledge graph also carries `knowledgeType` (e.g. `decision`) and `created`

@@ -788,7 +788,9 @@ export function createMemorySystem(
 
       // A filtered search keeps its larger pool (limit * 5 → limit * 15 per channel), so its
       // entries keep the scores they always had.
-      // --sort date takes the newest hits of a larger pool, so it needs that pool too.
+      // --sort date orders the best limit × 5 hits by date. A larger pool is no fix: the vector
+      // channel returns nearly every entry, and the newest entries of the store would win
+      // whatever the query (README states the bound).
       const fetchLimit = allowKeys || sort === "date" ? limit * 5 : limit;
       const hybridOptions = {
         limit: fetchLimit,
@@ -888,18 +890,21 @@ export function createMemorySystem(
 
     async read(input: MemoryReadInput): Promise<MemoryReadOutput> {
       let memory: Memory;
+      let fromIndex = project.searchIndex;
       try {
         memory = await project.store.readByPath(input.path);
       } catch {
         // Fall back to global store if available
         if (!global) throw new Error(`Memory not found: ${input.path}`);
         memory = await global.store.readByPath(input.path);
+        fromIndex = global.searchIndex;
       }
 
-      // Access tracking: update last_accessed and access_count
+      // Access tracking: update last_accessed and access_count, im Store der gelesenen Datei
+      // (die globale dec-001 ist nicht die Projekt-dec-001).
       const memId = memory.metadata.id;
       try {
-        await project.searchIndex.updateAccessTracking(memId);
+        await fromIndex.updateAccessTracking(memId);
       } catch {
         // Best-effort: entry may not exist in knowledge table
       }

@@ -124,6 +124,34 @@ describe("search review fixes (#36)", () => {
     expect(result.results.map((r) => r.title)).toEqual(["New webhook"]);
   });
 
+  test("reading a global file counts the access in the global store", async () => {
+    const hit = (await system.search({ tags: ["beta"] })).results[0];
+    const before = await counts();
+    await system.read({ path: hit?.source as string });
+    const after = await counts();
+    expect(after.global).toBe((before.global ?? 0) + 1);
+    expect(after.project).toBe(before.project);
+  });
+
+  test(
+    '--tags "" is refused',
+    async () => {
+      const cliProject = await createTempDir();
+      try {
+        writeFileSync(join(cliProject, "package.json"), '{"name":"x"}');
+        const proc = Bun.spawnSync(
+          ["bun", CLI, "search", "--query", "x", "--tags", "", "--no-global"],
+          { cwd: cliProject, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(proc.exitCode).toBe(1);
+        expect(proc.stderr.toString()).toContain("Missing value for --tags");
+      } finally {
+        await cleanupTempDir(cliProject);
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "--tags without a value is refused",
     async () => {

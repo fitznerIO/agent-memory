@@ -352,8 +352,12 @@ Examples:
           console.error("Missing value for --type");
           process.exit(1);
         }
-        // Leere Shell-Variable: `--tags` ohne Wert filterte sonst nach dem Tag "true".
-        if (flags.tags !== undefined && valuelessFlags.has("tags")) {
+        // Leere Shell-Variable: `--tags` ohne Wert oder `--tags ""` filterte sonst nach "true" bzw. gar nicht.
+        if (
+          flags.tags !== undefined &&
+          (valuelessFlags.has("tags") ||
+            !flags.tags.split(",").some((t) => t.trim()))
+        ) {
           console.error("Missing value for --tags");
           process.exit(1);
         }
@@ -368,7 +372,10 @@ Examples:
             limit: numberFlag(flags, "limit", "positive-int", MAX_SEARCH_LIMIT),
             minScore: numberFlag(flags, "min-score", "score"),
             tags: flags.tags
-              ? flags.tags.split(",").map((t) => t.trim())
+              ? flags.tags
+                  .split(",")
+                  .map((t) => t.trim())
+                  .filter(Boolean)
               : undefined,
             connected_to: flags["connected-to"] ?? flags.connected_to,
           });
