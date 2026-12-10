@@ -1,4 +1,5 @@
 import {
+  type KnowledgeTypeDecl,
   isKnowledgeType,
   registerKnowledgeType,
 } from "../shared/knowledge-types.ts";
@@ -11,6 +12,7 @@ import {
   type Logger,
   type MemoryAPI,
   type RegisteredExtension,
+  migrateExtensionsTable,
 } from "./types.ts";
 
 /** A loaded, installed extension: its definition, tools, and live context. */
@@ -57,6 +59,7 @@ export async function loadExtensions(
 
   // Ensure the registry table exists (§5.1). Idempotent.
   db.run(EXTENSIONS_TABLE_SQL);
+  migrateExtensionsTable(db);
 
   const registered = db.all<RegisteredExtension>("SELECT * FROM extensions");
   const loaded: LoadedExtension[] = [];
@@ -95,6 +98,37 @@ export async function loadExtensions(
 
     // 4. Collect tools.
     loaded.push({ extension: ext, tools: ext.tools, context: ctx });
+
+    // 5. Keep the declared types in the registry current (also fills rows from before the column).
+    db.run("UPDATE extensions SET knowledge_types = ? WHERE name = ?", [
+      JSON.stringify(ext.knowledgeTypes ?? []),
+      ext.name,
+    ]);
+  }
+
+  // Installiert, aber in diesem Prozess nicht geladen (private Erweiterung, normales CLI): nur
+  // ihre Typen registrieren, keine Tools. Sonst hielte forget "log-001" für Text und träfe die
+  // Einträge, die es zitieren, und rebuild-index kennte ihre Einträge nicht.
+  for (const row of registered) {
+    if (available.some((ext) => ext.name === row.name)) continue;
+    let decls: KnowledgeTypeDecl[] = [];
+    try {
+      decls = JSON.parse(row.knowledge_types ?? "[]");
+    } catch {
+      log.warn(
+        `Extension '${row.name}': unreadable knowledge_types in the registry`,
+      );
+    }
+    for (const kt of decls) {
+      if (isKnowledgeType(kt.type)) continue;
+      try {
+        registerKnowledgeType(kt);
+      } catch (error) {
+        log.warn(
+          `Extension '${row.name}' is not loaded; its type '${kt.type}' was not registered: ${(error as Error).message}`,
+        );
+      }
+    }
   }
 
   return loaded;
