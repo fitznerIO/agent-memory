@@ -148,6 +148,27 @@ describe("plain CLI on a store with a private extension (#38 review)", () => {
   );
 
   test(
+    "a search through the start file works while another process holds the write lock",
+    () => {
+      // Der Start darf nichts schreiben, wenn sich nichts geändert hat: ohne busy_timeout
+      // scheiterte sonst jede Leseoperation neben einem laufenden import mit "database is locked".
+      ok(START, ["search", "--query", "deploy"]);
+      const lock = new Database(join(project, INDEX));
+      try {
+        lock.run("BEGIN IMMEDIATE");
+        lock.run("UPDATE extensions SET config = config");
+        const result = run(START, ["search", "--query", "deploy"]);
+        expect(result.stderr).not.toContain("database is locked");
+        expect(result.exitCode).toBe(0);
+      } finally {
+        lock.run("ROLLBACK");
+        lock.close();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "after uninstall, rebuild-index stops before touching the index",
     () => {
       ok(START, ["notelog_add", "--text", "Second deploy"]);

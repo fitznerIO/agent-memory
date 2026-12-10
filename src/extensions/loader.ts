@@ -100,10 +100,15 @@ export async function loadExtensions(
     loaded.push({ extension: ext, tools: ext.tools, context: ctx });
 
     // 5. Keep the declared types in the registry current (also fills rows from before the column).
-    db.run("UPDATE extensions SET knowledge_types = ? WHERE name = ?", [
-      JSON.stringify(ext.knowledgeTypes ?? []),
-      ext.name,
-    ]);
+    //    Only when they changed: a write on every start fails with "database is locked" while
+    //    another process writes, and read-only commands would fail with it.
+    const declared = JSON.stringify(ext.knowledgeTypes ?? []);
+    if (row.knowledge_types !== declared) {
+      db.run("UPDATE extensions SET knowledge_types = ? WHERE name = ?", [
+        declared,
+        ext.name,
+      ]);
+    }
   }
 
   // Installiert, aber in diesem Prozess nicht geladen (private Erweiterung, normales CLI): nur
