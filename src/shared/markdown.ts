@@ -23,7 +23,8 @@ export function parseMarkdown(raw: string): MarkdownDocument {
   // Schließender Begrenzer: eine eigene Zeile "---". Ein "---" in einem Wert (Titel, Tag, Notiz)
   // beendete sonst das Frontmatter, und der Body wurde falsch gelesen (Review von #34).
   const afterFirstDelimiter = trimmed.slice(3); // Remove opening ---
-  const closing = /^---[ \t]*\r?$/m.exec(afterFirstDelimiter);
+  // Ohne Flag m: damit wären auch U+2028/U+2029 Zeilenenden, und "Release\u2028---" endete hier.
+  const closing = /(?:^|\n)---[ \t]*\r?(?=\n|$)/.exec(afterFirstDelimiter);
 
   if (!closing) {
     return { frontmatter: {}, body: trimmed };

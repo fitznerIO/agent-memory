@@ -23,4 +23,15 @@ describe("parseMarkdown closing delimiter", () => {
     expect(doc.frontmatter.title).toBe("T");
     expect(doc.body).toBe("Above\n\n---\n\nBelow");
   });
+
+  test("--- after U+2028 or U+2029 inside a value does not end the frontmatter", () => {
+    for (const sep of ["\u2028", "\u2029"]) {
+      const doc = parseMarkdown(
+        `---\ntitle: Release${sep}---\ntype: decision\n---\n\nBody`,
+      );
+      expect(doc.frontmatter.title).toBe(`Release${sep}---`);
+      expect(doc.frontmatter.type).toBe("decision");
+      expect(doc.body).toBe("Body");
+    }
+  });
 });
