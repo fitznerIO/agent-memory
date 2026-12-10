@@ -1,4 +1,5 @@
 import {
+  type KnowledgeTypeDecl,
   isKnowledgeType,
   registerKnowledgeType,
 } from "../shared/knowledge-types.ts";
@@ -11,6 +12,7 @@ import {
   type Logger,
   type MemoryAPI,
   type RegisteredExtension,
+  migrateExtensionsTable,
 } from "./types.ts";
 
 /** A loaded, installed extension: its definition, tools, and live context. */
@@ -39,6 +41,15 @@ const defaultLogger: Logger = {
   error: (m) => console.error(`[ext] ERROR ${m}`),
 };
 
+/** SQLite refused a write because another connection holds the lock. */
+function isBusy(error: unknown): boolean {
+  const e = error as { code?: string; message?: string };
+  return (
+    e?.code === "SQLITE_BUSY" ||
+    /database is locked/i.test(String(e?.message ?? ""))
+  );
+}
+
 /**
  * Startup discovery + loading of installed extensions (§6.1).
  *
@@ -57,6 +68,16 @@ export async function loadExtensions(
 
   // Ensure the registry table exists (§5.1). Idempotent.
   db.run(EXTENSIONS_TABLE_SQL);
+  // Migration und Nachtragen der Typen sind Schreibzugriffe. Hält gerade ein anderer Prozess die
+  // Schreibsperre, holt ein späterer Start sie nach, statt auch einen lesenden Befehl scheitern zu
+  // lassen ("database is locked": der Index setzt kein busy_timeout).
+  let typesColumn = true;
+  try {
+    migrateExtensionsTable(db);
+  } catch (error) {
+    if (!isBusy(error)) throw error;
+    typesColumn = false;
+  }
 
   const registered = db.all<RegisteredExtension>("SELECT * FROM extensions");
   const loaded: LoadedExtension[] = [];
@@ -95,6 +116,46 @@ export async function loadExtensions(
 
     // 4. Collect tools.
     loaded.push({ extension: ext, tools: ext.tools, context: ctx });
+
+    // 5. Keep the declared types in the registry current (also fills rows from before the column).
+    //    Only when they changed: a write on every start fails with "database is locked" while
+    //    another process writes, and read-only commands would fail with it.
+    const declared = JSON.stringify(ext.knowledgeTypes ?? []);
+    if (typesColumn && row.knowledge_types !== declared) {
+      try {
+        db.run("UPDATE extensions SET knowledge_types = ? WHERE name = ?", [
+          declared,
+          ext.name,
+        ]);
+      } catch (error) {
+        if (!isBusy(error)) throw error;
+      }
+    }
+  }
+
+  // Installiert, aber in diesem Prozess nicht geladen (private Erweiterung, normales CLI): nur
+  // ihre Typen registrieren, keine Tools. Sonst hielte forget "log-001" für Text und träfe die
+  // Einträge, die es zitieren, und rebuild-index kennte ihre Einträge nicht.
+  for (const row of registered) {
+    if (available.some((ext) => ext.name === row.name)) continue;
+    let decls: KnowledgeTypeDecl[] = [];
+    try {
+      decls = JSON.parse(row.knowledge_types ?? "[]");
+    } catch {
+      log.warn(
+        `Extension '${row.name}': unreadable knowledge_types in the registry`,
+      );
+    }
+    for (const kt of decls) {
+      if (isKnowledgeType(kt.type)) continue;
+      try {
+        registerKnowledgeType(kt);
+      } catch (error) {
+        log.warn(
+          `Extension '${row.name}' is not loaded; its type '${kt.type}' was not registered: ${(error as Error).message}`,
+        );
+      }
+    }
   }
 
   return loaded;

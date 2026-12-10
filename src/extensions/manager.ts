@@ -65,9 +65,15 @@ export async function installExtension(
 
   // 2. Record in the registry.
   db.run(
-    `INSERT INTO extensions (name, version, description, table_name)
-     VALUES (?, ?, ?, ?)`,
-    [ext.name, ext.version, ext.description, ext.schema.table],
+    `INSERT INTO extensions (name, version, description, table_name, knowledge_types)
+     VALUES (?, ?, ?, ?, ?)`,
+    [
+      ext.name,
+      ext.version,
+      ext.description,
+      ext.schema.table,
+      JSON.stringify(ext.knowledgeTypes ?? []),
+    ],
   );
 
   // 3. Register knowledge types BEFORE onInstall (so a tool fired in onInstall

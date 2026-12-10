@@ -1703,6 +1703,33 @@ export function createMemorySystem(
       // 1. Walk all markdown files from disk
       const allMemories = await project.store.list();
 
+      // Vor dem Zurücksetzen prüfen: eine Datei mit einem Typ, den dieser Prozess nicht kennt (etwa
+      // nach dem Deinstallieren der Erweiterung), scheiterte sonst NACH resetAll und ließ
+      // einen halb leeren Index zurück. Dann lieber gar nichts anfassen (Review von #38).
+      const knownTypes = new Set<string>([
+        ...getRegisteredKnowledgeTypes(),
+        "core",
+        "semantic",
+        "episodic",
+        "procedural",
+      ]);
+      const unknown = new Map<string, number>();
+      for (const memory of allMemories) {
+        const rawType = (memory.metadata as unknown as Record<string, unknown>)
+          .type;
+        if (typeof rawType === "string" && !knownTypes.has(rawType)) {
+          unknown.set(rawType, (unknown.get(rawType) ?? 0) + 1);
+        }
+      }
+      if (unknown.size > 0) {
+        const list = [...unknown]
+          .map(([type, n]) => `${type} (${n} ${n === 1 ? "file" : "files"})`)
+          .join(", ");
+        throw new Error(
+          `rebuild-index stopped before changing anything: unknown entry types ${list}. No extension installed in this store declares them (it was uninstalled?). Install the extension that defines them again (through its start file, runCli with { extensions }), then run rebuild-index.`,
+        );
+      }
+
       let totalEmbeddings = 0;
       let knowledgeEntries = 0;
 

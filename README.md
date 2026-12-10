@@ -362,6 +362,29 @@ agent-memory extensions uninstall bookmark  # drop table + clean ext.bookmark fr
 
 Uninstall removes the extension's table, registry row, and `ext.<name>` frontmatter blocks — knowledge entries, connections, tags, and git history all remain (they belong to the core). Deleting a knowledge entry (`forget`) cascades to the extension's row automatically.
 
+#### Private extensions (outside the package)
+
+An extension does not have to live in this repo. A project keeps it in its own code and writes a small start
+file that runs the normal CLI with it:
+
+```ts
+// memory.ts in your project
+import { runCli } from "agent-memory/cli";
+import { myExtension } from "./my-extension.ts";
+
+await runCli(process.argv.slice(2), { extensions: [myExtension] });
+```
+
+`bun memory.ts …` then takes every command and flag of `agent-memory`, and `myExtension` is available like a
+built-in one (`extensions install`, its tools as subcommands, `extensions uninstall`). There is no folder scanning and
+no dynamic import: the start file names its extensions in code. The normal `agent-memory` command keeps working on the
+same store: it does not load the private extension's code (no tools, not listed), but it knows its entry types
+and id prefixes, which `extensions install` records in the store. So `rebuild-index` keeps the extension's
+entries, and `forget --query log-001` deletes exactly that entry. After `extensions uninstall`, `rebuild-index`
+stops without changing anything while entries of the removed type are left; install the extension again first.
+A working example is in
+[`examples/private-extension/`](examples/private-extension/).
+
 ## CLI
 
 All commands output JSON — except `note`, `store`, `update` and `connect` with `--quiet`,
