@@ -1101,7 +1101,7 @@ export function createMemorySystem(
             );
           } catch (error) {
             if (!(error instanceof FullTextQueryError)) throw error;
-            // "A" is dropped by the sanitiser, "OR" or "bread AND butter" are FTS5 syntax errors.
+            // "A" is dropped by the sanitiser (upper-case AND/OR/NOT are refused above).
             // Nothing was searched, so "No entry contains" would not be true (#23).
             return {
               success: false,
