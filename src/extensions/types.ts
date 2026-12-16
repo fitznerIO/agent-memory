@@ -143,6 +143,8 @@ export interface RegisteredExtension {
   table_name: string;
   installed_at: string;
   config: string;
+  /** JSON array of the extension's KnowledgeTypeDecl, or null for rows written before it existed. */
+  knowledge_types?: string | null;
 }
 
 /** DDL for the `extensions` registry table (project store). */
@@ -152,5 +154,18 @@ export const EXTENSIONS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS extensions (
   description  TEXT,
   table_name   TEXT NOT NULL,
   installed_at TEXT NOT NULL DEFAULT (datetime('now')),
-  config       TEXT DEFAULT '{}'
+  config       TEXT DEFAULT '{}',
+  knowledge_types TEXT
 )`;
+
+/**
+ * Bring an `extensions` table created before `knowledge_types` up to date. Idempotent.
+ * Die Typen stehen im Register, damit ein Prozess, der die Erweiterung nicht lädt (das normale
+ * CLI neben einer privaten Erweiterung), ihre Typen und Id-Präfixe trotzdem kennt.
+ */
+export function migrateExtensionsTable(db: ExtensionDB): void {
+  const columns = db.all<{ name: string }>("PRAGMA table_info(extensions)");
+  if (!columns.some((c) => c.name === "knowledge_types")) {
+    db.run("ALTER TABLE extensions ADD COLUMN knowledge_types TEXT");
+  }
+}

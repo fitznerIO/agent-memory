@@ -27,6 +27,7 @@ export { findProjectRoot } from "./shared/config.ts";
 import {
   getIdPrefix,
   getRegisteredKnowledgeTypes,
+  isKnowledgeType,
 } from "./shared/knowledge-types.ts";
 import {
   getInverseType,
@@ -63,6 +64,7 @@ export type {
   MemoryReadOutput,
   MemorySearchInput,
   MemorySearchOutput,
+  MemoryStoreBatchOutput,
   MemoryStoreInput,
   MemoryStoreOutput,
   MemoryTraverseInput,
@@ -95,9 +97,11 @@ import type {
   ArchiveCandidate,
   CommitType,
   Connection,
+  ConnectionType,
   ConsolidationInput,
   ConsolidationOutput,
   DecayOutput,
+  KnowledgeEntry,
   KnowledgeType,
   Memory,
   MemoryCommitInput,
@@ -112,6 +116,7 @@ import type {
   MemoryReadOutput,
   MemorySearchInput,
   MemorySearchOutput,
+  MemoryStoreBatchOutput,
   MemoryStoreInput,
   MemoryStoreOutput,
   MemoryTraverseInput,
@@ -121,7 +126,75 @@ import type {
   RebuildIndexOutput,
   SearchResult,
   SessionState,
+  StoreSource,
 } from "./shared/types.ts";
+
+/** Why an input cannot be stored, or null. Checked for every entry before a batch writes anything. */
+function storeInputProblem(input: unknown): string | null {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return "must be an object with type, title and content";
+  }
+  const i = input as Record<string, unknown>;
+  if (typeof i.title !== "string" || i.title.trim() === "") {
+    return "title must be a non-empty string";
+  }
+  if (typeof i.content !== "string" || i.content.trim() === "") {
+    return "content must be a non-empty string";
+  }
+  if (typeof i.type !== "string" || !isKnowledgeType(i.type)) {
+    return `unknown type ${JSON.stringify(i.type)} (known: ${getRegisteredKnowledgeTypes().join(", ")})`;
+  }
+  if (
+    i.tags !== undefined &&
+    (!Array.isArray(i.tags) || i.tags.some((t) => typeof t !== "string"))
+  ) {
+    return "tags must be an array of strings";
+  }
+  if (i.connections !== undefined) {
+    if (!Array.isArray(i.connections)) return "connections must be an array";
+    for (const [n, connection] of i.connections.entries()) {
+      const problem = connectionProblem(connection);
+      if (problem) return `connection ${n}: ${problem}`;
+    }
+  }
+  return null;
+}
+
+const CONNECTION_TYPES: readonly ConnectionType[] = [
+  "related",
+  "builds_on",
+  "contradicts",
+  "part_of",
+  "supersedes",
+];
+
+/** Why a connection of a store input is malformed, or null. Whether its target exists is checked by the caller. */
+function connectionProblem(connection: unknown): string | null {
+  if (
+    typeof connection !== "object" ||
+    connection === null ||
+    Array.isArray(connection)
+  ) {
+    return "must be an object with target and type";
+  }
+  const c = connection as Record<string, unknown>;
+  if (typeof c.target !== "string" || c.target.trim() === "") {
+    return "target must be a non-empty string";
+  }
+  if (c.type === undefined) {
+    return `type is missing (known: ${CONNECTION_TYPES.join(", ")})`;
+  }
+  if (!CONNECTION_TYPES.includes(c.type as ConnectionType)) {
+    return `unknown type ${JSON.stringify(c.type)} (known: ${CONNECTION_TYPES.join(", ")})`;
+  }
+  if (c.note !== undefined && typeof c.note !== "string") {
+    return "note must be a string";
+  }
+  return null;
+}
+
+/** How many entries a batch embeds and writes before it reports progress. */
+const STORE_BATCH_CHUNK = 16;
 
 export interface MemorySystem {
   // v1 Tools API
@@ -134,6 +207,15 @@ export interface MemorySystem {
 
   // v2-lite Tools API
   memoryStore(input: MemoryStoreInput): Promise<MemoryStoreOutput>;
+  /**
+   * Store many entries in one run: the model loads once and contents are embedded in batches.
+   * Every input is validated before anything is written; an entry the store already holds (same
+   * type, title and content) is skipped, so a broken run can be started again.
+   */
+  memoryStoreBatch(
+    inputs: MemoryStoreInput[],
+    options?: { onProgress?: (done: number, total: number) => void },
+  ): Promise<MemoryStoreBatchOutput>;
   memoryConnect(input: MemoryConnectInput): Promise<MemoryConnectOutput>;
   memoryTraverse(input: MemoryTraverseInput): Promise<MemoryTraverseOutput>;
 
@@ -264,6 +346,37 @@ export interface CreateMemoryOptions {
  * Merge built-in and consumer-supplied extensions into one list. A duplicate
  * name throws, so a consumer can never silently shadow a built-in extension.
  */
+/** Reject a --since/--until value that is not a real calendar day written as YYYY-MM-DD. */
+function checkDay(field: "since" | "until", value: string | undefined): void {
+  if (value === undefined) return;
+  const ok =
+    /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) &&
+    new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+  if (!ok) {
+    throw new Error(
+      `Invalid ${field}: ${value} (expected a date as YYYY-MM-DD)`,
+    );
+  }
+}
+
+/** The number in a sequential id (`dec-012` → 12); 0 when there is none. */
+function idNumber(id: string): number {
+  const m = /-(\d+)$/.exec(id);
+  return m ? Number(m[1]) : 0;
+}
+
+/** Newest created first; the same day falls back to the higher id number. */
+function byCreatedDesc(
+  a: { createdAt: string; id: string },
+  b: { createdAt: string; id: string },
+): number {
+  const day = b.createdAt.slice(0, 10).localeCompare(a.createdAt.slice(0, 10));
+  if (day !== 0) return day;
+  const time = b.createdAt.localeCompare(a.createdAt);
+  return time !== 0 ? time : idNumber(b.id) - idNumber(a.id);
+}
+
 function mergeExtensions(
   builtin: Extension[],
   external: Extension[],
@@ -404,15 +517,18 @@ export function createMemorySystem(
   let session: SessionState | null = null;
   let loadedExtensions: LoadedExtension[] = [];
 
+  /** Index a memory with its vector. Pass `vector` when it is already computed (batch import). */
   async function indexMemoryWithEmbedding(
     memory: Memory,
     searchIndex: SearchIndex,
-  ): Promise<void> {
-    const result = await embedding.embed(memory.content);
+    vector?: Float32Array,
+  ): Promise<Float32Array> {
+    const embedded = vector ?? (await embedding.embed(memory.content)).vector;
     const memoryWithEmbedding = Object.assign({}, memory, {
-      embedding: result.vector,
+      embedding: embedded,
     });
     await searchIndex.index(memoryWithEmbedding);
+    return embedded;
   }
 
   /**
@@ -425,8 +541,12 @@ export function createMemorySystem(
     content: string,
     excludeId: string,
     limit = 5,
+    contentVector?: Float32Array,
   ): Promise<Array<{ id: string; title: string; relevance: number }>> {
-    const queryEmbed = await embedding.embed(content);
+    // store() has just embedded the same text for the index; reuse it instead of a second model run.
+    const queryEmbed = {
+      vector: contentVector ?? (await embedding.embed(content)).vector,
+    };
 
     let ftsResults: SearchResult[] = [];
     try {
@@ -478,6 +598,168 @@ export function createMemorySystem(
       .sort((a, b) => b.relevance - a.relevance)
       .slice(0, limit)
       .map((c) => ({ ...c, relevance: Math.round(c.relevance * 1000) / 1000 }));
+  }
+
+  /**
+   * A file read from disk as the memory the index expects. Entries written by store() carry the
+   * knowledge-graph frontmatter (`type: decision`, `created`/`updated` as dates), not the v1 fields
+   * the memories table needs; indexing them raw failed on `memories.created_at` (#14). Used by
+   * rebuildIndex() and update(). Files with a v1 type are returned unchanged.
+   */
+  function normalizeForIndex(
+    memory: Memory,
+    knowledgeTypes: Set<string>,
+  ): { memory: Memory; knowledgeType: string | null } {
+    const rawFm = memory.metadata as unknown as Record<string, unknown>;
+    const rawType = rawFm.type as string;
+    if (!knowledgeTypes.has(rawType)) return { memory, knowledgeType: null };
+    const createdTs = rawFm.created
+      ? new Date(String(rawFm.created)).getTime()
+      : Date.now();
+    const updatedTs = rawFm.updated
+      ? new Date(String(rawFm.updated)).getTime()
+      : createdTs;
+    return {
+      knowledgeType: rawType,
+      memory: {
+        metadata: {
+          id: (rawFm.id as string) ?? memory.metadata.id,
+          title: (rawFm.title as string) ?? memory.metadata.title ?? "Untitled",
+          type: knowledgeToMemoryType(
+            rawType as KnowledgeType,
+          ) as Memory["metadata"]["type"],
+          tags: Array.isArray(rawFm.tags)
+            ? (rawFm.tags as string[]).map((t) => String(t).toLowerCase())
+            : [],
+          importance: "medium",
+          createdAt: createdTs,
+          updatedAt: updatedTs,
+          lastAccessedAt: updatedTs,
+          source: "memory-store",
+        },
+        content: memory.content,
+        filePath: memory.filePath,
+      },
+    };
+  }
+
+  /**
+   * Write one knowledge entry: next sequential id, markdown file, knowledge + tag + memory index,
+   * initial connections. Shared by memoryStore() and memoryStoreBatch() so both produce the same
+   * entry. `precomputedVector` skips the model run when the caller embedded the content already.
+   */
+  async function writeKnowledgeEntry(
+    input: MemoryStoreInput,
+    precomputedVector?: Float32Array,
+  ): Promise<{ id: string; relFilePath: string; vector: Float32Array }> {
+    const now = new Date();
+    const isoNow = now.toISOString();
+
+    // Generate sequential ID
+    const id = await project.searchIndex.getNextSequentialId(input.type);
+    const slug = slugify(input.title);
+    const typeDir = knowledgeTypeDir(input.type);
+    const fileName = `${id}-${slug}.md`;
+    const relFilePath = join(typeDir, fileName);
+    const absFilePath = join(config.baseDir, relFilePath);
+
+    // Normalize tags to lowercase
+    const tags = (input.tags ?? []).map((t) => t.toLowerCase());
+
+    // Build connections for frontmatter
+    const connections = (input.connections ?? []).map((c) => ({
+      target: c.target,
+      type: c.type,
+      note: c.note,
+    }));
+
+    // Build frontmatter
+    const frontmatter: Record<string, unknown> = {
+      id,
+      title: input.title,
+      type: input.type,
+      tags,
+      created: isoNow.slice(0, 10),
+      updated: isoNow.slice(0, 10),
+      connections,
+    };
+
+    // Ensure directory exists
+    const dir = dirname(absFilePath);
+    mkdirSync(dir, { recursive: true });
+
+    const serialized = serializeMarkdown({
+      frontmatter,
+      body: input.content,
+    });
+    writeFileSync(absFilePath, serialized);
+
+    // Index in knowledge table
+    await project.searchIndex.indexKnowledge({
+      id,
+      title: input.title,
+      type: input.type,
+      filePath: relFilePath,
+      createdAt: isoNow,
+      updatedAt: isoNow,
+      accessCount: 0,
+      tags,
+    });
+
+    // Insert tags
+    if (tags.length > 0) {
+      await project.searchIndex.insertTags(id, tags);
+    }
+
+    // Also index in v1 memories table for search compatibility
+    const memoryObj: Memory = {
+      metadata: {
+        id,
+        title: input.title,
+        type: knowledgeToMemoryType(input.type) as Memory["metadata"]["type"],
+        tags,
+        importance: "medium",
+        createdAt: now.getTime(),
+        updatedAt: now.getTime(),
+        lastAccessedAt: now.getTime(),
+        source: "memory-store",
+      },
+      content: input.content,
+      filePath: relFilePath,
+    };
+    const vector = await indexMemoryWithEmbedding(
+      memoryObj,
+      project.searchIndex,
+      precomputedVector,
+    );
+
+    // Handle initial connections if provided
+    for (const conn of input.connections ?? []) {
+      const inverseType = getInverseType(conn.type);
+      // Insert forward connection
+      await project.searchIndex.insertConnection(
+        id,
+        conn.target,
+        conn.type,
+        conn.note,
+      );
+      // Insert inverse connection
+      await project.searchIndex.insertConnection(
+        conn.target,
+        id,
+        inverseType,
+        conn.note,
+      );
+      // Update target file's frontmatter with inverse connection
+      await updateFrontmatterConnections(
+        conn.target,
+        id,
+        inverseType,
+        conn.note,
+      );
+    }
+
+    return { id, relFilePath, vector };
   }
 
   /**
@@ -627,54 +909,176 @@ export function createMemorySystem(
     },
 
     async search(input: MemorySearchInput): Promise<MemorySearchOutput> {
-      const queryEmbedding = await embedding.embed(input.query);
-      const limit = input.limit ?? 5;
+      const query = input.query?.trim() ? input.query : undefined;
+      const types = (input.types ?? []).map((t) => t.trim()).filter(Boolean);
+      for (const t of types) {
+        if (!isKnowledgeType(t)) {
+          throw new Error(
+            `Unknown type: ${t} (known: ${getRegisteredKnowledgeTypes().join(", ")})`,
+          );
+        }
+      }
+      checkDay("since", input.since);
+      checkDay("until", input.until);
+      const hasTags = (input.tags ?? []).length > 0;
+      const byKnowledge =
+        types.length > 0 ||
+        input.since !== undefined ||
+        input.until !== undefined;
+      if (!query && !byKnowledge && !hasTags && !input.connected_to) {
+        throw new Error(
+          "search needs a query or at least one filter (query, types, tags, since, until, connected_to)",
+        );
+      }
+      const sort = input.sort ?? (query ? "score" : "date");
 
-      // Build filter sets for v2-lite tag and connected_to filters
-      let tagFilterIds: Set<string> | null = null;
-      let connFilterIds: Set<string> | null = null;
-
-      if (input.tags && input.tags.length > 0) {
-        const ids = await project.searchIndex.getEntriesByTags(input.tags);
-        tagFilterIds = new Set(ids);
+      // Knowledge entries of both stores: the type and date filters and the date sort read them.
+      const entries: Array<KnowledgeEntry & { storeSource: StoreSource }> = [];
+      if (byKnowledge || sort === "date" || !query) {
+        for (const e of await project.searchIndex.getAllKnowledgeEntries()) {
+          entries.push({ ...e, storeSource: "project" });
+        }
+        if (global) {
+          for (const e of await global.searchIndex.getAllKnowledgeEntries()) {
+            entries.push({ ...e, storeSource: "global" });
+          }
+        }
       }
 
+      // Build filter sets; an entry must pass each one that is set. Both stores number their ids
+      // on their own (dec-001 can be in each), so the sets hold store + id, never a bare id.
+      const keyOf = (store: StoreSource, id: string) => `${store}:${id}`;
+      // Index des Stores, aus dem ein Treffer stammt: Zugriffe zählen dort, nicht im Projekt-Store.
+      const indexOf = (store: StoreSource) =>
+        store === "global" && global ? global.searchIndex : project.searchIndex;
+      const filters: Set<string>[] = [];
+      if (hasTags) {
+        const tags = input.tags as string[];
+        const keys = (await project.searchIndex.getEntriesByTags(tags)).map(
+          (id) => keyOf("project", id),
+        );
+        if (global) {
+          for (const id of await global.searchIndex.getEntriesByTags(tags)) {
+            keys.push(keyOf("global", id));
+          }
+        }
+        filters.push(new Set(keys));
+      }
       if (input.connected_to) {
+        // Connections live in the project store only.
         const ids = await project.searchIndex.getConnectedEntryIds(
           input.connected_to,
         );
-        connFilterIds = new Set(ids);
+        filters.push(new Set(ids.map((id) => keyOf("project", id))));
+      }
+      if (byKnowledge) {
+        filters.push(
+          new Set(
+            entries
+              .filter((e) => {
+                const day = e.createdAt.slice(0, 10);
+                return (
+                  (types.length === 0 || types.includes(e.type)) &&
+                  (input.since === undefined || day >= input.since) &&
+                  (input.until === undefined || day <= input.until)
+                );
+              })
+              .map((e) => keyOf(e.storeSource, e.id)),
+          ),
+        );
+      }
+      const allowKeys =
+        filters.length === 0
+          ? undefined
+          : new Set(
+              [...(filters[0] as Set<string>)].filter((key) =>
+                filters.every((set) => set.has(key)),
+              ),
+            );
+      // The search index of each store gets the bare ids of its own entries only.
+      const allowIdsOf = (store: StoreSource) =>
+        allowKeys === undefined
+          ? undefined
+          : new Set(
+              [...allowKeys]
+                .filter((key) => key.startsWith(`${store}:`))
+                .map((key) => key.slice(store.length + 1)),
+            );
+
+      // Only filters, no query: list the matching entries, newest first.
+      if (!query) {
+        const limit = input.limit ?? 10;
+        const matches = entries
+          .filter((e) => allowKeys?.has(keyOf(e.storeSource, e.id)))
+          .sort(byCreatedDesc);
+        const page = await Promise.all(
+          matches.slice(0, limit).map(async (e) => {
+            const store =
+              e.storeSource === "global" && global
+                ? global.store
+                : project.store;
+            let content = "";
+            try {
+              content = (await store.readByPath(e.filePath)).content;
+            } catch {
+              // The index knows an entry whose file is gone; list it without text.
+            }
+            return {
+              content,
+              source: e.filePath,
+              score: 0,
+              exactMatch: false,
+              type: knowledgeToMemoryType(e.type),
+              knowledgeType: e.type,
+              created: e.createdAt.slice(0, 10),
+              lastAccessed: e.lastAccessed ?? e.updatedAt,
+              storeSource: e.storeSource,
+              id: e.id,
+              title: e.title,
+              tags: e.tags,
+              connections: e.connections,
+            };
+          }),
+        );
+        // Same access tracking as a search with a query (#11 is undecided; unchanged here).
+        for (const r of page) {
+          try {
+            await indexOf(r.storeSource).updateAccessTracking(r.id);
+          } catch {
+            // Best-effort
+          }
+        }
+        return { results: page, totalFound: matches.length };
       }
 
-      // Both filters together: an entry must pass each one that is set.
-      const allowIds =
-        tagFilterIds && connFilterIds
-          ? new Set([...tagFilterIds].filter((id) => connFilterIds.has(id)))
-          : (tagFilterIds ?? connFilterIds ?? undefined);
+      const queryEmbedding = await embedding.embed(query);
+      const limit = input.limit ?? 5;
 
       // A filtered search keeps its larger pool (limit * 5 → limit * 15 per channel), so its
       // entries keep the scores they always had.
-      const fetchLimit = allowIds ? limit * 5 : limit;
+      // --sort date orders the best limit × 5 hits by date. A larger pool is no fix: the vector
+      // channel returns nearly every entry, and the newest entries of the store would win
+      // whatever the query (README states the bound).
+      const fetchLimit = allowKeys || sort === "date" ? limit * 5 : limit;
       const hybridOptions = {
         limit: fetchLimit,
         minScore: input.minScore ?? 0.3,
-        allowIds,
       };
 
       // Search project store
       const projectResults = await project.searchIndex.searchHybrid(
-        input.query,
+        query,
         queryEmbedding.vector,
-        hybridOptions,
+        { ...hybridOptions, allowIds: allowIdsOf("project") },
       );
 
       // Search global store if available
       let rawResults: SearchResult[];
       if (global) {
         const globalResults = await global.searchIndex.searchHybrid(
-          input.query,
+          query,
           queryEmbedding.vector,
-          hybridOptions,
+          { ...hybridOptions, allowIds: allowIdsOf("global") },
         );
         rawResults = mergeSearchResults(
           projectResults,
@@ -685,13 +1089,34 @@ export function createMemorySystem(
         rawResults = projectResults;
       }
 
+      // --sort date: the same hits, newest created first. Sorted before the limit cuts, or the
+      // newest hit can be cut off for an older one with a better score.
+      if (sort === "date") {
+        const createdOf = new Map(
+          entries.map((e) => [keyOf(e.storeSource, e.id), e.createdAt]),
+        );
+        const createdAt = (r: SearchResult) =>
+          createdOf.get(keyOf(r.storeSource, r.memory.metadata.id)) ?? "";
+        rawResults = [...rawResults].sort((a, b) =>
+          byCreatedDesc(
+            { createdAt: createdAt(a), id: a.memory.metadata.id },
+            { createdAt: createdAt(b), id: b.memory.metadata.id },
+          ),
+        );
+      }
+
       const finalResults = rawResults.slice(0, limit);
 
-      // Enrich results with v2-lite metadata
+      // Enrich results with v2-lite metadata, from the store the hit came from: the other store
+      // may hold a different entry under the same id.
       const enrichedResults = await Promise.all(
         finalResults.map(async (r) => {
           const id = r.memory.metadata.id;
-          const knowledgeEntry = await project.searchIndex.getKnowledgeById(id);
+          const index =
+            r.storeSource === "global" && global
+              ? global.searchIndex
+              : project.searchIndex;
+          const knowledgeEntry = await index.getKnowledgeById(id);
 
           return {
             content: r.memory.content,
@@ -703,6 +1128,8 @@ export function createMemorySystem(
               r.memory.metadata.lastAccessedAt,
             ).toISOString(),
             storeSource: r.storeSource,
+            knowledgeType: knowledgeEntry?.type,
+            created: knowledgeEntry?.createdAt.slice(0, 10),
             // v2-lite enrichment (only if entry exists in knowledge table)
             id: knowledgeEntry?.id ?? id,
             title: knowledgeEntry?.title ?? r.memory.metadata.title,
@@ -716,7 +1143,7 @@ export function createMemorySystem(
       for (const r of enrichedResults) {
         if (r.id) {
           try {
-            await project.searchIndex.updateAccessTracking(r.id);
+            await indexOf(r.storeSource).updateAccessTracking(r.id);
           } catch {
             // Best-effort
           }
@@ -731,18 +1158,21 @@ export function createMemorySystem(
 
     async read(input: MemoryReadInput): Promise<MemoryReadOutput> {
       let memory: Memory;
+      let fromIndex = project.searchIndex;
       try {
         memory = await project.store.readByPath(input.path);
       } catch {
         // Fall back to global store if available
         if (!global) throw new Error(`Memory not found: ${input.path}`);
         memory = await global.store.readByPath(input.path);
+        fromIndex = global.searchIndex;
       }
 
-      // Access tracking: update last_accessed and access_count
+      // Access tracking: update last_accessed and access_count, im Store der gelesenen Datei
+      // (die globale dec-001 ist nicht die Projekt-dec-001).
       const memId = memory.metadata.id;
       try {
-        await project.searchIndex.updateAccessTracking(memId);
+        await fromIndex.updateAccessTracking(memId);
       } catch {
         // Best-effort: entry may not exist in knowledge table
       }
@@ -777,10 +1207,21 @@ export function createMemorySystem(
 
       let indexed = false;
       try {
-        await indexMemoryWithEmbedding(updated, project.searchIndex);
+        const { memory: forIndex, knowledgeType } = normalizeForIndex(
+          updated,
+          new Set(getRegisteredKnowledgeTypes()),
+        );
+        if (knowledgeType) {
+          // The entry was just changed, whatever its frontmatter date says.
+          forIndex.metadata.updatedAt = Date.now();
+        }
+        await indexMemoryWithEmbedding(forIndex, project.searchIndex);
         indexed = true;
-      } catch {
-        // Indexing failed, continue
+      } catch (error) {
+        // The file is written; only the index lags. Say so instead of failing silently (#14).
+        console.error(
+          `[agent-memory] updated ${input.path} but could not re-index it (${(error as Error).message}); run rebuild-index`,
+        );
       }
 
       // Both numbers describe what was WRITTEN, not what was passed in — with mode "append" those
@@ -917,6 +1358,19 @@ export function createMemorySystem(
         // literally, as whole words, in order, with only spaces or punctuation between them,
         // case-insensitive. The candidate list is not capped: the count below must be exact, and
         // with a cap many near-misses ranked first could push a real phrase match out.
+        // Upper-case AND, OR and NOT read as operators to a person too ("bread AND butter" is
+        // two conditions, not a phrase). The search treats them as words since #32; forget keeps
+        // refusing them, as before (#23): a delete must not guess which reading was meant.
+        // Die Meldung nennt die Regel: die Suche führt die Anfrage seit #32 ja aus.
+        if (
+          /(^|[^\p{L}\p{N}_])(AND|OR|NOT)($|[^\p{L}\p{N}_])/u.test(input.query)
+        ) {
+          return {
+            success: false,
+            forgotten: [],
+            message: `Upper-case AND, OR and NOT are ambiguous in a delete, so nothing was forgotten for "${input.query}". Write them in lower case or use the entry id.`,
+          };
+        }
         const phrase = forgetPhrase(input.query);
         let candidates: SearchResult[] = [];
         if (phrase) {
@@ -928,7 +1382,7 @@ export function createMemorySystem(
             );
           } catch (error) {
             if (!(error instanceof FullTextQueryError)) throw error;
-            // "A" is dropped by the sanitiser, "OR" or "bread AND butter" are FTS5 syntax errors.
+            // "A" is dropped by the sanitiser (upper-case AND/OR/NOT are refused above).
             // Nothing was searched, so "No entry contains" would not be true (#23).
             return {
               success: false,
@@ -942,11 +1396,15 @@ export function createMemorySystem(
         // delete a file that no longer contains the query. A file that is gone or cannot be read is
         // skipped. (An entry whose new text the stale index does not know is missed.)
         const matches: SearchResult[] = [];
+        // Candidates whose file no longer has the text the index holds: edited by hand since the
+        // last index write. forget reads the files anyway, so it can say so (#25).
+        let outdated = 0;
         for (const r of candidates) {
           const file = await project.store
             .readByPath(r.memory.filePath)
             .catch(() => null);
           if (!file || file.metadata.id !== r.memory.metadata.id) continue;
+          if (file.content.trim() !== r.memory.content.trim()) outdated++;
           // A title may be missing or not a string ("title: 2026").
           const title = String(file.metadata.title ?? "");
           if (
@@ -956,11 +1414,15 @@ export function createMemorySystem(
             matches.push({ ...r, memory: file });
           }
         }
+        const staleNote =
+          outdated === 0
+            ? ""
+            : ` ${outdated} ${outdated === 1 ? "entry has" : "entries have"} an outdated search index (edited since it was indexed), so the result may be incomplete; run rebuild-index.`;
         if (matches.length === 0) {
           return {
             success: true,
             forgotten: [],
-            message: `No entry in the project store contains "${input.query}". Nothing was forgotten.`,
+            message: `No entry in the project store contains "${input.query}". Nothing was forgotten.${staleNote}`,
           };
         }
 
@@ -982,11 +1444,12 @@ export function createMemorySystem(
             success: false,
             forgotten: [],
             message:
-              input.scope === "topic"
+              (input.scope === "topic"
                 ? `${found} Nothing was forgotten: --scope topic forgets at most ${FORGET_TOPIC_MAX} entries. Forget one id, or narrow the query.`
                 : matches.length > FORGET_TOPIC_MAX
                   ? `${found} Nothing was forgotten: forget one id, or narrow the query.`
-                  : `${found} Nothing was forgotten: forget one id, or use --scope topic.`,
+                  : `${found} Nothing was forgotten: forget one id, or use --scope topic.`) +
+              staleNote,
           };
         }
         targets = matches.map((r) => r.memory);
@@ -1055,108 +1518,7 @@ export function createMemorySystem(
     // -- v2-lite tools --------------------------------------------------------
 
     async memoryStore(input: MemoryStoreInput): Promise<MemoryStoreOutput> {
-      const now = new Date();
-      const isoNow = now.toISOString();
-
-      // Generate sequential ID
-      const id = await project.searchIndex.getNextSequentialId(input.type);
-      const slug = slugify(input.title);
-      const typeDir = knowledgeTypeDir(input.type);
-      const fileName = `${id}-${slug}.md`;
-      const relFilePath = join(typeDir, fileName);
-      const absFilePath = join(config.baseDir, relFilePath);
-
-      // Normalize tags to lowercase
-      const tags = (input.tags ?? []).map((t) => t.toLowerCase());
-
-      // Build connections for frontmatter
-      const connections = (input.connections ?? []).map((c) => ({
-        target: c.target,
-        type: c.type,
-        note: c.note,
-      }));
-
-      // Build frontmatter
-      const frontmatter: Record<string, unknown> = {
-        id,
-        title: input.title,
-        type: input.type,
-        tags,
-        created: isoNow.slice(0, 10),
-        updated: isoNow.slice(0, 10),
-        connections,
-      };
-
-      // Ensure directory exists
-      const dir = dirname(absFilePath);
-      mkdirSync(dir, { recursive: true });
-
-      const serialized = serializeMarkdown({
-        frontmatter,
-        body: input.content,
-      });
-      writeFileSync(absFilePath, serialized);
-
-      // Index in knowledge table
-      await project.searchIndex.indexKnowledge({
-        id,
-        title: input.title,
-        type: input.type,
-        filePath: relFilePath,
-        createdAt: isoNow,
-        updatedAt: isoNow,
-        accessCount: 0,
-        tags,
-      });
-
-      // Insert tags
-      if (tags.length > 0) {
-        await project.searchIndex.insertTags(id, tags);
-      }
-
-      // Also index in v1 memories table for search compatibility
-      const memoryObj: Memory = {
-        metadata: {
-          id,
-          title: input.title,
-          type: knowledgeToMemoryType(input.type) as Memory["metadata"]["type"],
-          tags,
-          importance: "medium",
-          createdAt: now.getTime(),
-          updatedAt: now.getTime(),
-          lastAccessedAt: now.getTime(),
-          source: "memory-store",
-        },
-        content: input.content,
-        filePath: relFilePath,
-      };
-      await indexMemoryWithEmbedding(memoryObj, project.searchIndex);
-
-      // Handle initial connections if provided
-      for (const conn of input.connections ?? []) {
-        const inverseType = getInverseType(conn.type);
-        // Insert forward connection
-        await project.searchIndex.insertConnection(
-          id,
-          conn.target,
-          conn.type,
-          conn.note,
-        );
-        // Insert inverse connection
-        await project.searchIndex.insertConnection(
-          conn.target,
-          id,
-          inverseType,
-          conn.note,
-        );
-        // Update target file's frontmatter with inverse connection
-        await updateFrontmatterConnections(
-          conn.target,
-          id,
-          inverseType,
-          conn.note,
-        );
-      }
+      const { id, relFilePath, vector } = await writeKnowledgeEntry(input);
 
       // Connection discovery: find related entries
       let suggestedConnections: MemoryStoreOutput["suggested_connections"] = [];
@@ -1165,6 +1527,8 @@ export function createMemorySystem(
           `${input.title} ${input.content.slice(0, 100)}`,
           input.content,
           id,
+          5,
+          vector,
         );
       } catch {
         // Discovery is best-effort
@@ -1179,6 +1543,128 @@ export function createMemorySystem(
         suggested_connections: suggestedConnections,
         existing_tags: existingTags,
       };
+    },
+
+    async memoryStoreBatch(
+      inputs: MemoryStoreInput[],
+      options?: { onProgress?: (done: number, total: number) => void },
+    ): Promise<MemoryStoreBatchOutput> {
+      // 1. Validate everything first: a bad entry in the middle must not leave half a run behind.
+      inputs.forEach((input, index) => {
+        const problem = storeInputProblem(input);
+        if (problem) throw new Error(`entry ${index}: ${problem}`);
+      });
+
+      // 2. What the store already holds, by type + title. Content is read from the file only for a
+      //    title match, so a large store costs one index query, not one file read per entry.
+      const keyOf = (type: string, title: string) => `${type}\u0000${title}`;
+      const existing = new Map<
+        string,
+        Array<{ id: string; filePath: string; content?: string }>
+      >();
+      const storedIds = new Set<string>();
+      for (const entry of await project.searchIndex.getAllKnowledgeEntries()) {
+        const key = keyOf(entry.type, entry.title);
+        const list = existing.get(key) ?? [];
+        list.push({ id: entry.id, filePath: entry.filePath });
+        existing.set(key, list);
+        storedIds.add(entry.id);
+      }
+
+      // Every connection target must exist before the run. An entry of this batch cannot be a
+      // target: its id is assigned while writing, so the file cannot know it.
+      inputs.forEach((input, index) => {
+        for (const [n, c] of (input.connections ?? []).entries()) {
+          if (!storedIds.has(c.target)) {
+            throw new Error(
+              `entry ${index}: connection ${n}: target ${JSON.stringify(c.target)} is not in the project store (a connection can only point to an entry stored before the import)`,
+            );
+          }
+        }
+      });
+
+      const contentOf = (entry: { filePath: string; content?: string }) => {
+        if (entry.content === undefined) {
+          const abs = join(config.baseDir, entry.filePath);
+          entry.content = existsSync(abs)
+            ? parseMarkdown(readFileSync(abs, "utf-8")).body.trim()
+            : "";
+        }
+        return entry.content;
+      };
+
+      // 3. Decide per input: skip (already stored, or a repeat inside this batch) or store.
+      type Row = MemoryStoreBatchOutput["results"][number];
+      const results: Row[] = inputs.map((_, index) => ({
+        index,
+        status: "stored",
+        id: "",
+        file_path: "",
+      }));
+      const firstInBatch = new Map<string, number>();
+      const repeatOf = new Map<number, number>();
+      const toStore: number[] = [];
+      inputs.forEach((input, index) => {
+        const content = input.content.trim();
+        const match = (existing.get(keyOf(input.type, input.title)) ?? []).find(
+          (e) => contentOf(e) === content,
+        );
+        if (match) {
+          results[index] = {
+            index,
+            status: "skipped",
+            id: match.id,
+            file_path: match.filePath,
+          };
+          return;
+        }
+        const batchKey = `${keyOf(input.type, input.title)}\u0000${content}`;
+        const first = firstInBatch.get(batchKey);
+        if (first !== undefined) {
+          repeatOf.set(index, first);
+          return;
+        }
+        firstInBatch.set(batchKey, index);
+        toStore.push(index);
+      });
+
+      // 4. Embed a chunk in one model call, write it, report progress. Entries are written in input
+      //    order, so ids stay sequential per type; a run that dies keeps every finished entry.
+      for (let start = 0; start < toStore.length; start += STORE_BATCH_CHUNK) {
+        const chunk = toStore.slice(start, start + STORE_BATCH_CHUNK);
+        const vectors = await embedding.embedBatch(
+          chunk.map((i) => (inputs[i] as MemoryStoreInput).content),
+        );
+        for (const [n, i] of chunk.entries()) {
+          const written = await writeKnowledgeEntry(
+            inputs[i] as MemoryStoreInput,
+            vectors[n]?.vector,
+          );
+          results[i] = {
+            index: i,
+            status: "stored",
+            id: written.id,
+            file_path: written.relFilePath,
+          };
+        }
+        options?.onProgress?.(
+          Math.min(start + chunk.length, toStore.length),
+          toStore.length,
+        );
+      }
+
+      for (const [index, first] of repeatOf) {
+        const original = results[first] as Row;
+        results[index] = {
+          index,
+          status: "skipped",
+          id: original.id,
+          file_path: original.file_path,
+        };
+      }
+
+      const stored = results.filter((r) => r.status === "stored").length;
+      return { stored, skipped: results.length - stored, results };
     },
 
     async memoryConnect(
@@ -1276,11 +1762,35 @@ export function createMemorySystem(
     async rebuildIndex(): Promise<RebuildIndexOutput> {
       const startTime = Date.now();
 
-      // 1. Clear all index data
-      project.searchIndex.resetAll();
-
-      // 2. Walk all markdown files from disk
+      // 1. Walk all markdown files from disk
       const allMemories = await project.store.list();
+
+      // Vor dem Zurücksetzen prüfen: eine Datei mit einem Typ, den dieser Prozess nicht kennt (etwa
+      // nach dem Deinstallieren der Erweiterung), scheiterte sonst NACH resetAll und ließ
+      // einen halb leeren Index zurück. Dann lieber gar nichts anfassen (Review von #38).
+      const knownTypes = new Set<string>([
+        ...getRegisteredKnowledgeTypes(),
+        "core",
+        "semantic",
+        "episodic",
+        "procedural",
+      ]);
+      const unknown = new Map<string, number>();
+      for (const memory of allMemories) {
+        const rawType = (memory.metadata as unknown as Record<string, unknown>)
+          .type;
+        if (typeof rawType === "string" && !knownTypes.has(rawType)) {
+          unknown.set(rawType, (unknown.get(rawType) ?? 0) + 1);
+        }
+      }
+      if (unknown.size > 0) {
+        const list = [...unknown]
+          .map(([type, n]) => `${type} (${n} ${n === 1 ? "file" : "files"})`)
+          .join(", ");
+        throw new Error(
+          `rebuild-index stopped before changing anything: unknown entry types ${list}. No extension installed in this store declares them (it was uninstalled?). Install the extension that defines them again (through its start file, runCli with { extensions }), then run rebuild-index.`,
+        );
+      }
 
       let totalEmbeddings = 0;
       let knowledgeEntries = 0;
@@ -1307,53 +1817,49 @@ export function createMemorySystem(
       ]);
 
       // --- Pass 1: Index memories, knowledge entries, and tags ---
-      for (const memory of allMemories) {
+      // Contents are embedded in chunks, one model call per chunk instead of one per file (#15).
+      // Same vectors as one at a time (mean pooling uses the attention mask).
+      const normalized = allMemories.map((memory) => ({
+        raw: memory,
+        ...normalizeForIndex(memory, KNOWLEDGE_TYPES),
+      }));
+      // embedBatch sorts by length and chunks internally. If the batch fails, fall back to one
+      // text at a time so a single bad text costs only its own vector.
+      let vectors: Array<Float32Array | undefined>;
+      try {
+        vectors = (
+          await embedding.embedBatch(normalized.map((n) => n.memory.content))
+        ).map((r) => r.vector);
+      } catch {
+        vectors = [];
+        for (const n of normalized) {
+          try {
+            vectors.push((await embedding.embed(n.memory.content)).vector);
+          } catch {
+            vectors.push(undefined);
+          }
+        }
+      }
+
+      // 2. Clear all index data — erst jetzt, nach dem Einbetten (#15 bettet alles vorab ein): sonst
+      // stand der Index die ganze Einbettungszeit leer, und ein Abbruch ließ ihn leer zurück.
+      project.searchIndex.resetAll();
+
+      for (const [index, item] of normalized.entries()) {
+        const memory = item.raw;
         const rawFm = memory.metadata as unknown as Record<string, unknown>;
         const rawType = rawFm.type as string;
-        const isV2Lite = KNOWLEDGE_TYPES.has(rawType);
+        const isV2Lite = item.knowledgeType !== null;
+        const normalizedMemory = item.memory;
 
-        let normalizedMemory: Memory;
-        if (isV2Lite) {
-          const createdTs = rawFm.created
-            ? new Date(String(rawFm.created)).getTime()
-            : Date.now();
-          const updatedTs = rawFm.updated
-            ? new Date(String(rawFm.updated)).getTime()
-            : createdTs;
-          normalizedMemory = {
-            metadata: {
-              id: (rawFm.id as string) ?? memory.metadata.id,
-              title:
-                (rawFm.title as string) ?? memory.metadata.title ?? "Untitled",
-              type: knowledgeToMemoryType(
-                rawType as KnowledgeType,
-              ) as Memory["metadata"]["type"],
-              tags: Array.isArray(rawFm.tags)
-                ? (rawFm.tags as string[]).map((t) => String(t).toLowerCase())
-                : [],
-              importance: "medium",
-              createdAt: createdTs,
-              updatedAt: updatedTs,
-              lastAccessedAt: updatedTs,
-              source: "memory-store",
-            },
-            content: memory.content,
-            filePath: memory.filePath,
-          };
-        } else {
-          normalizedMemory = memory;
-        }
-
-        // Embed and index in memories/FTS/vec
-        try {
-          const embResult = await embedding.embed(normalizedMemory.content);
-          const memWithEmbed = Object.assign({}, normalizedMemory, {
-            embedding: embResult.vector,
-          });
-          await project.searchIndex.index(memWithEmbed);
+        // Index in memories/FTS/vec (without a vector when embedding failed: best-effort)
+        const vector = vectors[index];
+        if (vector) {
+          await project.searchIndex.index(
+            Object.assign({}, normalizedMemory, { embedding: vector }),
+          );
           totalEmbeddings++;
-        } catch {
-          // Best-effort: skip files that fail to embed
+        } else {
           await project.searchIndex.index(normalizedMemory);
         }
 

@@ -3,10 +3,10 @@
 // Both used to throw "no such column: <token>" because a hyphen survived sanitizeFtsQuery() and
 // reached FTS5, which reads `-token` as column-exclusion syntax. The old split regex
 // /\b(\w+)-(\w+)\b/g missed chained hyphens and non-ASCII words.
-import { describe, test, expect, beforeEach, afterEach } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createSearchIndex } from "../../src/search/index.ts";
 import type { SearchIndex } from "../../src/search/types.ts";
 import type { MemoryConfig } from "../../src/shared/config.ts";
@@ -61,8 +61,16 @@ describe("sanitizeFtsQuery — hyphen handling (inc-005)", () => {
     idx = createSearchIndex(makeConfig(join(tempDir, "search.sqlite")));
     // Contains the date in hyphenated form, so the query's tokens (2026, 08, 27) all appear —
     // sanitizeFtsQuery joins the groups with AND.
-    await idx.index(makeMemory("ep-001", "Tagesplan 2026-08-27 mit Notizen vom Tag", "Tagesplan"));
-    await idx.index(makeMemory("ep-002", "Neustart und Übergabe der Sitzung", "Übergabe"));
+    await idx.index(
+      makeMemory(
+        "ep-001",
+        "Tagesplan 2026-08-27 mit Notizen vom Tag",
+        "Tagesplan",
+      ),
+    );
+    await idx.index(
+      makeMemory("ep-002", "Neustart und Übergabe der Sitzung", "Übergabe"),
+    );
   });
 
   afterEach(() => {
@@ -127,13 +135,18 @@ describe("sanitizeFtsQuery — hyphen handling (inc-005)", () => {
   });
 
   // forget() must tell "found nothing" from "could not search" (#23): the sanitiser drops a
-  // one-letter query, FTS5 rejects a bare OR or an AND between words. With `strict`, such a query
-  // throws instead of returning [].
+  // one-letter query. With `strict`, such a query throws instead of returning [].
   test("strict: a query that cannot run throws FullTextQueryError", async () => {
-    for (const q of ["A", "OR", "bread AND butter", "AND OR NOT"]) {
-      await expect(
-        idx.searchText(q, 10, { strict: true }),
-      ).rejects.toBeInstanceOf(FullTextQueryError);
+    await expect(
+      idx.searchText("A", 10, { strict: true }),
+    ).rejects.toBeInstanceOf(FullTextQueryError);
+  });
+
+  // Seit #32 sind großgeschriebene AND/OR/NOT Wörter, keine FTS5-Operatoren: sie laufen auch strict.
+  test("strict: upper-case AND, OR and NOT run as words", async () => {
+    for (const q of ["OR", "bread AND butter", "AND OR NOT"]) {
+      const results = await idx.searchText(q, 10, { strict: true });
+      expect(Array.isArray(results)).toBe(true);
     }
   });
 

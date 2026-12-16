@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { buildExtensionDispatch } from "./extensions/tool-registry.ts";
 import { createMemorySystem } from "./index.ts";
-import type { MemorySystem } from "./index.ts";
+import type { Extension, MemoryStoreInput, MemorySystem } from "./index.ts";
 import { migrateDiscoverConnections } from "./migration/discover-connections.ts";
 import { migrateNamespaceTags } from "./migration/namespace-tags.ts";
 import { migrateSplitFiles } from "./migration/split-files.ts";
@@ -101,6 +101,30 @@ function requireFlag(flags: Record<string, string>, name: string): string {
 }
 
 /**
+ * Write a line to stdout completely, also into a pipe (#29). Once the embedding runtime is loaded,
+ * stdout is non-blocking: console.log wrote what fit into the 64 KiB pipe buffer and silently
+ * dropped the rest, so a large search answer arrived as broken JSON. This writes synchronously and
+ * waits briefly whenever the pipe is full (EAGAIN) until the reader has caught up.
+ */
+function printOut(text: string): void {
+  const buf = Buffer.from(`${text}\n`);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  let offset = 0;
+  while (offset < buf.length) {
+    try {
+      offset += writeSync(1, buf, offset, buf.length - offset);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // Leser hat die Pipe geschlossen (`| head`, `| true`): die Arbeit ist getan, nur niemand liest
+      // mehr. Still aufhören statt Exit 1, sonst wiederholt ein Agent ein erfolgreiches `store`.
+      if (code === "EPIPE") return;
+      if (code !== "EAGAIN") throw error;
+      Atomics.wait(pause, 0, 0, 5);
+    }
+  }
+}
+
+/**
  * Print a command's result: pretty JSON by default, one line with --quiet. An agent reading a long
  * JSON answer (plus a warning on stderr) took a successful `store` for a failure. A result that
  * reports `success: false` is always printed in full, so --quiet never hides a failure.
@@ -116,7 +140,7 @@ function report(
     "success" in result &&
     result.success === false;
   const quiet = flags.quiet === "true" && !failed;
-  console.log(quiet ? quietLine : JSON.stringify(result, null, 2));
+  printOut(quiet ? quietLine : JSON.stringify(result, null, 2));
 }
 
 /**
@@ -139,8 +163,51 @@ function indexOwner(sqlitePath: string): string {
   return basename(dir) === ".index" ? dirname(dir) : dir;
 }
 
+/**
+ * Read the files for `import`: each must hold a JSON array of store inputs. Everything is read and
+ * checked here, before the memory system starts, so a typo in file 3 writes nothing from file 1.
+ * Entry checks (type, title, content, connections and their targets) run in memoryStoreBatch,
+ * before it writes anything; it names the bad entry.
+ */
+function readImportFiles(
+  files: string[],
+): Array<{ file: string; index: number; input: MemoryStoreInput }> {
+  if (files.length === 0) {
+    console.error(
+      "Missing file: import <file.json> [<file.json> ...] (each a JSON array of {type, title, tags?, content})",
+    );
+    process.exit(1);
+  }
+  const rows: Array<{ file: string; index: number; input: MemoryStoreInput }> =
+    [];
+  for (const file of files) {
+    if (!existsSync(file)) {
+      console.error(`import: ${file} does not exist`);
+      process.exit(1);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, "utf-8"));
+    } catch (error) {
+      console.error(
+        `import: ${file} is not valid JSON (${(error as Error).message})`,
+      );
+      process.exit(1);
+    }
+    if (!Array.isArray(parsed)) {
+      console.error(`import: ${file} must hold a JSON array of entries`);
+      process.exit(1);
+    }
+    parsed.forEach((input, index) => {
+      rows.push({ file, index, input: input as MemoryStoreInput });
+    });
+  }
+  return rows;
+}
+
 async function initSystem(
   flags: Record<string, string>,
+  extensions: Extension[] = [],
 ): Promise<MemorySystem> {
   const overrides: Record<string, unknown> = {};
 
@@ -194,25 +261,31 @@ async function initSystem(
     );
   }
 
-  const system = createMemorySystem(overrides);
+  const system = createMemorySystem(overrides, { extensions });
   await system.start();
   return system;
 }
 
-async function main(): Promise<void> {
-  const { command, positionals, flags } = parseArgs(process.argv.slice(2));
+async function main(
+  argv: string[],
+  extensions: Extension[] = [],
+): Promise<void> {
+  const { command, positionals, flags } = parseArgs(argv);
 
   if (!command || command === "help") {
-    console.log(`agent-memory — Persistent memory for AI agents
+    printOut(`agent-memory — Persistent memory for AI agents
 
 Commands:
   note           Save a note to memory
-  search         Hybrid search across all memories
+  search         Hybrid search across all memories; filters: --type a,b --tags x
+                 --since/--until YYYY-MM-DD --sort date|score (--query optional with a filter)
   read           Read a specific memory file
   update         Update memory content (--mode replace|append, default: replace)
   forget         Delete one id, or the entries containing the query as a phrase (entry: 1, topic: up to 10)
   commit         Git commit pending changes
   store          Create individual knowledge file (v2-lite)
+  import         Store many entries from JSON files in one run: import <file.json> [...]
+                 (each file: array of {type, title, tags?, content}; entries already stored are skipped)
   connect        Create bidirectional connection (v2-lite)
   traverse       Navigate knowledge network (v2-lite)
   rebuild-index  Rebuild search index from markdown files (re-embeds all)
@@ -233,9 +306,12 @@ Global flags:
 Examples:
   agent-memory note --content "User prefers TypeScript" --type semantic --importance medium
   agent-memory search --query "TypeScript preferences" --limit 5
+  agent-memory search --type session --tags tagesplan --limit 1   # newest session tagged tagesplan
+  agent-memory search --type decision --since 2026-12-01          # all decisions since that day
   agent-memory read --path "semantic/abc123.md"
   agent-memory update --path "semantic/abc123.md" --content "Nachtrag" --reason "Ergaenzung" --mode append
   agent-memory store --title "Webhook statt Polling" --type decision --content "..."
+  agent-memory import entries-1.json entries-2.json --quiet
   agent-memory connect --source dec-001 --target inc-001 --type related
   agent-memory traverse --start dec-001 --direction both
   agent-memory commit --message "Session notes" --type consolidate
@@ -258,17 +334,17 @@ Examples:
     switch (step) {
       case "split-files": {
         const results = migrateSplitFiles(baseDir);
-        console.log(JSON.stringify(results, null, 2));
+        printOut(JSON.stringify(results, null, 2));
         break;
       }
       case "namespace-tags": {
         const results = migrateNamespaceTags(baseDir);
-        console.log(JSON.stringify(results, null, 2));
+        printOut(JSON.stringify(results, null, 2));
         break;
       }
       case "discover-connections": {
         const results = await migrateDiscoverConnections(baseDir);
-        console.log(JSON.stringify(results, null, 2));
+        printOut(JSON.stringify(results, null, 2));
         break;
       }
       default:
@@ -283,7 +359,7 @@ Examples:
   let system: MemorySystem | null = null;
 
   try {
-    system = await initSystem(flags);
+    system = await initSystem(flags, extensions);
 
     // Determine target store for write operations
     const useGlobal = flags.global === "true" && system.globalStore;
@@ -306,16 +382,85 @@ Examples:
       }
 
       case "search": {
-        const result = await system.search({
-          query: requireFlag(flags, "query"),
-          limit: numberFlag(flags, "limit", "positive-int", MAX_SEARCH_LIMIT),
-          minScore: numberFlag(flags, "min-score", "score"),
-          tags: flags.tags
-            ? flags.tags.split(",").map((t) => t.trim())
-            : undefined,
-          connected_to: flags["connected-to"] ?? flags.connected_to,
-        });
-        console.log(JSON.stringify(result, null, 2));
+        const listFlag = (name: string) =>
+          flags[name]
+            ? flags[name]
+                .split(",")
+                .map((t) => t.trim())
+                .filter(Boolean)
+            : undefined;
+        const types = listFlag("type");
+        const hasFilter =
+          types !== undefined ||
+          flags.tags !== undefined ||
+          flags.since !== undefined ||
+          flags.until !== undefined ||
+          (flags["connected-to"] ?? flags.connected_to) !== undefined;
+        // Without a filter --query stays required (an empty call must not list the store).
+        const query =
+          flags.query !== undefined || !hasFilter
+            ? requireFlag(flags, "query")
+            : undefined;
+        for (const name of ["since", "until"] as const) {
+          const v = flags[name];
+          if (
+            v !== undefined &&
+            (valuelessFlags.has(name) || !/^\d{4}-\d{2}-\d{2}$/.test(v))
+          ) {
+            console.error(
+              `Invalid --${name}: ${v} (expected a date as YYYY-MM-DD)`,
+            );
+            process.exit(1);
+          }
+        }
+        const sort = flags.sort;
+        if (sort !== undefined && sort !== "date" && sort !== "score") {
+          console.error(`Invalid --sort: ${sort} (expected date or score)`);
+          process.exit(1);
+        }
+        if (
+          flags.type !== undefined &&
+          (valuelessFlags.has("type") || !types?.length)
+        ) {
+          console.error("Missing value for --type");
+          process.exit(1);
+        }
+        // Leere Shell-Variable: `--tags` ohne Wert oder `--tags ""` filterte sonst nach "true" bzw. gar nicht.
+        if (
+          flags.tags !== undefined &&
+          (valuelessFlags.has("tags") ||
+            !flags.tags.split(",").some((t) => t.trim()))
+        ) {
+          console.error("Missing value for --tags");
+          process.exit(1);
+        }
+        let result: Awaited<ReturnType<MemorySystem["search"]>>;
+        try {
+          result = await system.search({
+            query,
+            types,
+            since: flags.since,
+            until: flags.until,
+            sort: sort as "date" | "score" | undefined,
+            limit: numberFlag(flags, "limit", "positive-int", MAX_SEARCH_LIMIT),
+            minScore: numberFlag(flags, "min-score", "score"),
+            tags: flags.tags
+              ? flags.tags
+                  .split(",")
+                  .map((t) => t.trim())
+                  .filter(Boolean)
+              : undefined,
+            connected_to: flags["connected-to"] ?? flags.connected_to,
+          });
+        } catch (error) {
+          // Bad --type or date reaches here; name the flag the way the user typed it.
+          const message = (error as Error).message
+            .replace(/^Unknown type:/, "Invalid --type:")
+            .replace(/^Invalid (since|until):/, "Invalid --$1:");
+          console.error(message);
+          process.exit(1);
+        }
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -323,7 +468,7 @@ Examples:
         const result = await system.read({
           path: requireFlag(flags, "path"),
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -369,7 +514,7 @@ Examples:
           scope,
           confirm: flags.confirm === "true",
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -383,7 +528,7 @@ Examples:
             | "consolidate"
             | "archive",
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -403,6 +548,49 @@ Examples:
             : undefined,
         });
         report(flags, result, `stored ${result.id} ${result.file_path}`);
+        break;
+      }
+
+      case "import": {
+        const rows = readImportFiles(positionals);
+        let result: Awaited<ReturnType<MemorySystem["memoryStoreBatch"]>>;
+        try {
+          result = await system.memoryStoreBatch(
+            rows.map((r) => r.input),
+            {
+              onProgress: (done, total) =>
+                console.error(`[agent-memory] import: ${done}/${total} stored`),
+            },
+          );
+        } catch (error) {
+          // memoryStoreBatch says "entry <n>" for the whole list; name the file and its own index.
+          const message = (error as Error).message;
+          const m = /^entry (\d+): (.*)$/s.exec(message);
+          const row = m ? rows[Number(m[1])] : undefined;
+          console.error(
+            row
+              ? `import: ${row.file} entry ${row.index}: ${m?.[2]}`
+              : `import: ${message}`,
+          );
+          process.exitCode = 1;
+          break;
+        }
+        const output = {
+          stored: result.stored,
+          skipped: result.skipped,
+          results: result.results.map((r) => ({
+            file: rows[r.index]?.file,
+            index: rows[r.index]?.index,
+            status: r.status,
+            id: r.id,
+            file_path: r.file_path,
+          })),
+        };
+        report(
+          flags,
+          output,
+          `imported ${result.stored} stored, ${result.skipped} skipped`,
+        );
         break;
       }
 
@@ -435,7 +623,7 @@ Examples:
             | "both",
           depth: numberFlag(flags, "depth", "positive-int"),
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -445,7 +633,7 @@ Examples:
         console.error(
           `Rebuild complete: ${result.totalDocuments} docs, ${result.totalEmbeddings} embeddings, ${result.knowledgeEntries} knowledge entries (${(result.elapsed / 1000).toFixed(1)}s)`,
         );
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -453,7 +641,7 @@ Examples:
         const result = await system.consolidate({
           dryRun: flags["dry-run"] === "true",
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
@@ -475,14 +663,14 @@ Examples:
           maxAgeDays: maxAge,
           minAccessCount: minAccess,
         });
-        console.log(JSON.stringify(result, null, 2));
+        printOut(JSON.stringify(result, null, 2));
         break;
       }
 
       case "extensions": {
         const sub = positionals[0];
         if (sub === "list") {
-          console.log(JSON.stringify(system.listExtensions(), null, 2));
+          printOut(JSON.stringify(system.listExtensions(), null, 2));
         } else if (sub === "install") {
           const name = positionals[1];
           if (!name) {
@@ -503,14 +691,14 @@ Examples:
           const name = positionals[1];
           if (!name) {
             // No name → list all with installed state.
-            console.log(JSON.stringify(system.listExtensions(), null, 2));
+            printOut(JSON.stringify(system.listExtensions(), null, 2));
           } else {
             const status = system.extensionStatus(name);
             if (!status) {
               console.error(`Unknown extension: ${name}`);
               process.exit(1);
             }
-            console.log(JSON.stringify(status, null, 2));
+            printOut(JSON.stringify(status, null, 2));
           }
         } else {
           console.error(
@@ -529,7 +717,7 @@ Examples:
         const handler = dispatch.get(command);
         if (handler) {
           const result = await handler(flags);
-          console.log(JSON.stringify(result, null, 2));
+          printOut(JSON.stringify(result, null, 2));
           break;
         }
         console.error(
@@ -551,4 +739,44 @@ Examples:
   }
 }
 
-main();
+/**
+ * End the run as soon as the work is done. Left to itself the process lingered about 4 s after
+ * printing (the embedding runtime winds down its threads), which made every call ~9 s instead of
+ * ~5 s. Exiting must not cut the output: stdout is drained first, so a large answer read through
+ * a pipe arrives complete.
+ */
+async function drainAndExit(): Promise<never> {
+  await new Promise<void>((resolve) => {
+    if (process.stdout.write("", () => resolve())) return;
+    process.stdout.once("drain", () => resolve());
+  });
+  process.exit(process.exitCode ?? 0);
+}
+
+/**
+ * Run the CLI with these arguments, plus extensions that live outside this package. A project
+ * with a private extension writes a small start file instead of changing the core:
+ *
+ *   import { runCli } from "agent-memory/cli";
+ *   import { myExtension } from "./my-extension.ts";
+ *   await runCli(process.argv.slice(2), { extensions: [myExtension] });
+ *
+ * The extensions are known exactly like the built-in ones (install, status, uninstall, tools as
+ * subcommands). No folder scanning, no dynamic import: the start file names them in code. Like
+ * the CLI, this ends the process when the command is done (exit code 0, or 1 on an error).
+ */
+export async function runCli(
+  argv: string[],
+  options?: { extensions?: Extension[] },
+): Promise<void> {
+  await main(argv, options?.extensions ?? []).then(drainAndExit, (error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return drainAndExit();
+  });
+}
+
+// Only as the entry file (`bun src/cli.ts …`, the `agent-memory` bin); importing runs nothing.
+if (import.meta.main) {
+  void runCli(process.argv.slice(2));
+}

@@ -35,7 +35,11 @@ describe("CLI output after a write (#12)", () => {
     writeFileSync(join(project, "package.json"), '{"name":"x"}');
     // First call creates the store (and says so on stderr); later calls run on an existing store.
     run(["note", "--content", "The dashboard is deployed with docker compose"]);
-    run(["note", "--content", "Deploy the dashboard again after the config change"]);
+    run([
+      "note",
+      "--content",
+      "Deploy the dashboard again after the config change",
+    ]);
   }, TEST_TIMEOUT);
 
   afterAll(async () => {
@@ -141,10 +145,10 @@ describe("CLI output after a write (#12)", () => {
     TEST_TIMEOUT,
   );
 
-  // Pins today's behaviour of #14 (update does not re-index an entry created by `store`): --quiet
-  // must say so instead of hiding it. When #14 is fixed this becomes the plain "updated" line.
+  // #14 ist behoben: update indexiert einen mit `store` geschriebenen Eintrag neu, also die
+  // einfache "updated"-Zeile (der Hinweis "index NOT updated" bleibt für einen echten Fehlschlag).
   test(
-    "update --quiet says when the search index was not updated",
+    "update --quiet on a store entry: the plain updated line",
     () => {
       const result = run([
         "update",
@@ -158,7 +162,7 @@ describe("CLI output after a write (#12)", () => {
       ]);
       expect(result.exitCode).toBe(0);
       expect(result.stdout).toBe(
-        "updated semantic/decisions/dec-002-second-deploy-decision.md (file written, search index NOT updated)\n",
+        "updated semantic/decisions/dec-002-second-deploy-decision.md\n",
       );
     },
     TEST_TIMEOUT,

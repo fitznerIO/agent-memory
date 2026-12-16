@@ -362,6 +362,29 @@ agent-memory extensions uninstall bookmark  # drop table + clean ext.bookmark fr
 
 Uninstall removes the extension's table, registry row, and `ext.<name>` frontmatter blocks — knowledge entries, connections, tags, and git history all remain (they belong to the core). Deleting a knowledge entry (`forget`) cascades to the extension's row automatically.
 
+#### Private extensions (outside the package)
+
+An extension does not have to live in this repo. A project keeps it in its own code and writes a small start
+file that runs the normal CLI with it:
+
+```ts
+// memory.ts in your project
+import { runCli } from "agent-memory/cli";
+import { myExtension } from "./my-extension.ts";
+
+await runCli(process.argv.slice(2), { extensions: [myExtension] });
+```
+
+`bun memory.ts …` then takes every command and flag of `agent-memory`, and `myExtension` is available like a
+built-in one (`extensions install`, its tools as subcommands, `extensions uninstall`). There is no folder scanning and
+no dynamic import: the start file names its extensions in code. The normal `agent-memory` command keeps working on the
+same store: it does not load the private extension's code (no tools, not listed), but it knows its entry types
+and id prefixes, which `extensions install` records in the store. So `rebuild-index` keeps the extension's
+entries, and `forget --query log-001` deletes exactly that entry. After `extensions uninstall`, `rebuild-index`
+stops without changing anything while entries of the removed type are left; install the extension again first.
+A working example is in
+[`examples/private-extension/`](examples/private-extension/).
+
 ## CLI
 
 All commands output JSON — except `note`, `store`, `update` and `connect` with `--quiet`,
@@ -379,6 +402,14 @@ bun run cli -- search --query "TypeScript preferences" --limit 5
 
 # Search with tags and graph filters
 bun run cli -- search --query "API integration" --tags "tech/api" --connected-to dec-001
+
+# Filter without a query: newest first, no model load (default limit 10)
+bun run cli -- search --type session --tags tagesplan --limit 1      # newest session tagged "tagesplan"
+bun run cli -- search --type decision --since 2026-12-01             # all decisions created since that day
+bun run cli -- search --type decision,incident --since 2026-11-01 --until 2026-11-30
+
+# A query, ordered by date instead of score
+bun run cli -- search --query "webhook" --sort date
 
 # Read a specific memory
 bun run cli -- read --path "semantic/abc123.md"
@@ -398,6 +429,14 @@ bun run cli -- commit --message "Session notes" --type consolidate
 # Store a knowledge entry
 bun run cli -- store --title "Webhook statt Polling" --type decision \
   --content "We switched to webhooks because..." --tags "tech/api,patterns/integration"
+
+# Store many entries in one run (model loads once, contents are embedded in batches)
+# Each file: a JSON array of {"type", "title", "tags"?, "content", "connections"?}.
+# All files are checked before anything is written, connections included: each needs a known
+# type and a target that is already in the store (not an entry of the same import).
+# An entry the store already holds (same type, title and content) is skipped, so a broken
+# run can simply be started again.
+bun run cli -- import entries-1.json entries-2.json --quiet   # → imported 445 stored, 0 skipped
 
 # Connect two entries
 bun run cli -- connect --source dec-001 --target inc-001 --type related --note "Related incident"
@@ -427,8 +466,27 @@ Global flags:
 --global-dir <path>   Global memory directory (default: ~/.agent-memory)
 --no-global           Disable global store
 --global              Route writes to global store
---quiet               One line instead of JSON for note, store, update, connect
+--quiet               One line instead of JSON for note, store, update, connect, import
 ```
+
+Search filters (combine with AND; `--query` is optional once a filter is given):
+
+```
+--type <a,b>          Knowledge types (decision, incident, entity, pattern, workflow, note, session, or an
+                      extension type); any of them
+--tags <a,b>          Tags, hierarchical ("tech" matches "tech/ai"); any of them
+--since <YYYY-MM-DD>  Created on or after this day
+--until <YYYY-MM-DD>  Created on or before this day
+--sort date|score     Default: score with a query, date (newest created first) without one. With a query,
+                      date orders the best 5 × limit matches by date
+```
+
+Every result of an entry in the knowledge graph also carries `knowledgeType` (e.g. `decision`) and `created`
+(`YYYY-MM-DD`). `type` keeps its meaning: the memory type (`semantic`, `episodic`, `procedural`).
+
+`--type`, `--since`, `--until` and `--sort date` read the knowledge graph, so they apply to entries written
+with `store` (or `import`, or an extension). A session note written with `note` has no knowledge type and no
+created date there: these filters leave it out, and `--sort date` puts it after every dated hit.
 
 ### Example output
 
@@ -586,7 +644,7 @@ await memory.stop();
 | `search` | `{ query, type?, limit?, minScore?, tags?, connected_to? }` | Hybrid search across all memories |
 | `read` | `{ path }` | Read a specific memory file |
 | `update` | `{ path, content, reason, mode? }` | Update content + auto-reindex. `mode: "append"` keeps the existing body and adds to it; default is `"replace"` |
-| `forget` | `{ query, scope, confirm }` | Works on the project store only. A `query` that is one entry id deletes exactly that entry, or nothing if no entry has it; if several files have that id, nothing is deleted and the message names them. If the global store has an entry with the same id, nothing is deleted either: each store numbers its ids on its own and `search` lists hits of both, so the id may mean the global entry. The message names both titles; to delete the project entry, forget the id with the global store switched off (`--no-global`). If both stores are the same folder, the id is deleted as usual. An id is a registered prefix and a number (`dec-012`, `note 130`, `note #130`, `DEC‑012`, `note #١٣٠`; the prefixes are `dec`, `entity`, `inc`, `pat`, `wf`, `note`, `session` and those of installed extensions) or a UUID. Case, any spaces or punctuation between the parts, digits of any script and surrounding punctuation are ignored. A prefix and a number always count as an id (`session 3`), even if an entry contains those words as text; `gpt-5`, with no registered prefix, is text. A query that contains ids in a list or a sentence is refused. Any other `query` matches entries whose title or text contains it as a phrase: its words as whole words, in order, only spaces or punctuation between them, case-insensitive (`rat` does not match `rater`; a stem-only match is not enough). `forget` never picks from the matches: `scope: "entry"` deletes the one matching entry, `"topic"` up to 10. With more matches nothing is deleted, and the message gives the count and up to 10 ids (`success: false`). A query that matches nothing deletes nothing. A query full-text search cannot run (`A`, `OR`) deletes nothing and says so. The phrase is checked against the file itself, but the candidates come from the search index: after editing files by hand, run `rebuild-index`, or text the index does not know yet is not found. If a delete fails half-way, forget stops and the answer lists the files already gone (`Forgot 1 of 2, then could not delete …`) |
+| `forget` | `{ query, scope, confirm }` | Works on the project store only. A `query` that is one entry id deletes exactly that entry, or nothing if no entry has it; if several files have that id, nothing is deleted and the message names them. If the global store has an entry with the same id, nothing is deleted either: each store numbers its ids on its own and `search` lists hits of both, so the id may mean the global entry. The message names both titles; to delete the project entry, forget the id with the global store switched off (`--no-global`). If both stores are the same folder, the id is deleted as usual. An id is a registered prefix and a number (`dec-012`, `note 130`, `note #130`, `DEC‑012`, `note #١٣٠`; the prefixes are `dec`, `entity`, `inc`, `pat`, `wf`, `note`, `session` and those of installed extensions) or a UUID. Case, any spaces or punctuation between the parts, digits of any script and surrounding punctuation are ignored. A prefix and a number always count as an id (`session 3`), even if an entry contains those words as text; `gpt-5`, with no registered prefix, is text. A query that contains ids in a list or a sentence is refused. Any other `query` matches entries whose title or text contains it as a phrase: its words as whole words, in order, only spaces or punctuation between them, case-insensitive (`rat` does not match `rater`; a stem-only match is not enough). `forget` never picks from the matches: `scope: "entry"` deletes the one matching entry, `"topic"` up to 10. With more matches nothing is deleted, and the message gives the count and up to 10 ids (`success: false`). A query that matches nothing deletes nothing. A query full-text search cannot run (`A`) deletes nothing and says so. A query with upper-case `AND`, `OR` or `NOT` is refused and deletes nothing: write them in lower case or use the entry id. The phrase is checked against the file itself, but the candidates come from the search index: after editing files by hand, run `rebuild-index`, or text the index does not know yet is not found. If a delete fails half-way, forget stops and the answer lists the files already gone (`Forgot 1 of 2, then could not delete …`) |
 | `commit` | `{ message, type }` | Git commit with semantic type |
 | `memoryStore` | `{ title, type, content, tags?, connections? }` | Store a knowledge entry |
 | `memoryConnect` | `{ source_id, target_id, type, note? }` | Create bidirectional connection |
