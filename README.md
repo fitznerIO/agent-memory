@@ -323,8 +323,8 @@ an access, and on an up-to-date store a search leaves the files and the search i
 stores unchanged (#11; SQLite's transient `-shm` file aside). Like every command, opening a
 store can still write: once, to create a missing store or upgrade an older index schema or
 extension registry after an update; on every start, if an installed extension's startup hook
-writes; and in a git project it adds `.agent-memory/` to the project's `.gitignore` if that
-line is missing. Pass `--track` (or `--track true`; `track: true` in the API) to count every
+writes; and in a git project it adds the store directory to the project's `.gitignore` if it
+is not listed there yet. Pass `--track` (or `--track true`; `track: true` in the API) to count every
 returned hit as accessed, as `search` did before. Any other value (`--track false`) counts
 nothing. The extension facade's
 `search` does not count either; its `read(id)` is an index lookup, not an access.
