@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -10,14 +11,23 @@ const TEST_TIMEOUT = 120_000;
 const query = "prism";
 
 function snapshot(dir: string) {
+  // Flush CLI writes from the WAL into the index before comparing bytes.
+  for (const file of readdirSync(dir, { recursive: true })) {
+    if (!file.endsWith(".sqlite")) continue;
+    const db = new Database(join(dir, file));
+    try {
+      db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally {
+      db.close();
+    }
+  }
+
   const files = new Map<string, Buffer>();
   for (const entry of readdirSync(dir, {
     recursive: true,
     withFileTypes: true,
   })) {
     if (entry.isDirectory()) continue;
-    // SQLite can leave transient sidecars between processes. Keep the main index.
-    if (entry.name.endsWith("-wal") || entry.name.endsWith("-shm")) continue;
     const path = join(entry.parentPath, entry.name);
     files.set(relative(dir, path), readFileSync(path));
   }
@@ -98,7 +108,10 @@ describe("CLI search", () => {
         const current = after[i];
         if (!current) throw new Error("Missing store snapshot");
         expect([...current.keys()].sort()).toEqual([...files.keys()].sort());
-        for (const [path, bytes] of files) {
+        // Compare the main index before any remaining SQLite sidecars.
+        for (const [path, bytes] of [...files].sort(([a], [b]) =>
+          a.localeCompare(b),
+        )) {
           expect(current.get(path)?.equals(bytes), path).toBe(true);
         }
       }

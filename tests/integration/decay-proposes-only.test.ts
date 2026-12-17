@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -42,14 +43,23 @@ describe("decay only proposes archive candidates", () => {
   }, TEST_TIMEOUT);
 
   function snapshot() {
+    // Flush CLI writes from the WAL into the index before comparing bytes.
+    for (const file of readdirSync(baseDir, { recursive: true })) {
+      if (!file.endsWith(".sqlite")) continue;
+      const db = new Database(join(baseDir, file));
+      try {
+        db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+      } finally {
+        db.close();
+      }
+    }
+
     const files = new Map<string, Buffer>();
     for (const entry of readdirSync(baseDir, {
       recursive: true,
       withFileTypes: true,
     })) {
       if (entry.isDirectory()) continue;
-      // SQLite can leave transient sidecars between processes. Keep the main index.
-      if (entry.name.endsWith("-wal") || entry.name.endsWith("-shm")) continue;
       const path = join(entry.parentPath, entry.name);
       files.set(relative(baseDir, path), readFileSync(path));
     }
