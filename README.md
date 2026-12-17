@@ -314,12 +314,17 @@ one without.
 
 ### Access tracking and decay
 
-**Only `read` counts as an access.** Reading an entry (`read --path …`, `read()` in the API) sets
-its `last_accessed` to now and adds 1 to its `access_count`, in the index of the store the file
-was read from. `search` only reads: appearing in a result list is not an access, and a search
-leaves the files and the search index of both stores unchanged (#11; SQLite's transient `-shm`
-file aside). Pass `--track` (`track: true` in the API)
-to count every returned hit as accessed, as `search` did before. The extension facade's
+**Only `read` counts as an access.** Reading a knowledge entry (`read --path …`, `read()` in the
+API) sets its `last_accessed` to now and adds 1 to its `access_count`, in the index of the store
+the file was read from. Only knowledge entries (`store`, `import`, consolidation) have these
+counters; session notes written with `note` have none, so reading them counts nothing and
+`decay` does not look at them. `search` itself writes nothing: appearing in a result list is not
+an access, and on an up-to-date store a search leaves the files and the search index of both
+stores unchanged (#11; SQLite's transient `-shm` file aside). Like every command, opening a
+store can still write once — it creates a missing store, upgrades an older index schema or
+extension registry after an update, and runs the startup hooks of installed extensions. Pass
+`--track` (`track: true` in the API) to count every returned hit as accessed, as `search` did
+before. The extension facade's
 `search` does not count either; its `read(id)` is an index lookup, not an access.
 
 **`decay` uses these counters and only proposes.** `decay` (`getArchiveCandidates()`) looks at

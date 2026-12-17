@@ -79,8 +79,9 @@ bunx agent-memory read --path "semantic/abc123.md"
 
 - `--path` (required): Relative file path (from search results `source` field)
 
-`read` is what counts as an access: it sets `last_accessed` and adds 1 to `access_count`. `decay` uses
-these counters, so read the entries you actually use instead of relying on the search result text.
+`read` is what counts as an access: for a knowledge entry (created with `store` or `import`) it sets
+`last_accessed` and adds 1 to `access_count`. `decay` uses these counters, so read the entries you actually
+use instead of relying on the search result text. Session notes (`note`) have no counters.
 
 ### update — Modify existing memory
 
