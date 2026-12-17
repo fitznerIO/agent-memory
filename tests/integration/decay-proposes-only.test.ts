@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { createMemorySystem } from "../../src/index.ts";
 import { cleanupTempDir, createTempDir } from "../helpers/fixtures.ts";
@@ -60,7 +60,13 @@ describe("decay only proposes archive candidates", () => {
       withFileTypes: true,
     })) {
       if (entry.isDirectory()) continue;
+      // SQLite rebuilds the shared-memory WAL index on open.
+      if (entry.name.endsWith("-shm")) continue;
       const path = join(entry.parentPath, entry.name);
+      if (entry.name.endsWith("-wal")) {
+        expect(statSync(path).size, path).toBe(0);
+        continue;
+      }
       files.set(relative(baseDir, path), readFileSync(path));
     }
     expect(files.has(".index/search.sqlite")).toBe(true);
