@@ -62,7 +62,7 @@ bunx agent-memory search --query "what to find" [--limit 5] [--min-score 0.0]
 - `--limit`: Max results (default: 5)
 - `--min-score`: Minimum relevance score 0.0-1.0 (default: 0.3, use 0.0 for broad search)
 - `--no-global`: Only search project store
-- `--track`: Count the hits as accessed (see `read`). Without it, search changes nothing in the store.
+- `--track`: Count the hits as accessed (see `read`). Without it, search writes no access counters.
 
 `search` is read-only: being in a result list does not count as use. Returns `{ results: [...], totalFound: N }`. Each result includes `storeSource: "project" | "global"`.
 Results that contain every query word literally (case and ä/ae spelling ignored) come first and have

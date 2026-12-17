@@ -321,10 +321,12 @@ counters; session notes written with `note` have none, so reading them counts no
 `decay` does not look at them. `search` itself writes nothing: appearing in a result list is not
 an access, and on an up-to-date store a search leaves the files and the search index of both
 stores unchanged (#11; SQLite's transient `-shm` file aside). Like every command, opening a
-store can still write once — it creates a missing store, upgrades an older index schema or
-extension registry after an update, and runs the startup hooks of installed extensions. Pass
-`--track` (`track: true` in the API) to count every returned hit as accessed, as `search` did
-before. The extension facade's
+store can still write: once, to create a missing store or upgrade an older index schema or
+extension registry after an update; on every start, if an installed extension's startup hook
+writes; and in a git project it adds `.agent-memory/` to the project's `.gitignore` if that
+line is missing. Pass `--track` (or `--track true`; `track: true` in the API) to count every
+returned hit as accessed, as `search` did before. Any other value (`--track false`) counts
+nothing. The extension facade's
 `search` does not count either; its `read(id)` is an index lookup, not an access.
 
 **`decay` uses these counters and only proposes.** `decay` (`getArchiveCandidates()`) looks at

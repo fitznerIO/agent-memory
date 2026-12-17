@@ -14,10 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists looked used and never became a `decay` candidate, and every measurement against a real
   store changed it. Now `search` itself writes nothing — the query path, the filter-only path and the extension
   facade's `search` alike; on an up-to-date store the files and the search index of both stores
-  stay unchanged (opening a store can still migrate it once after an update, as for every
-  command). The counters exist for knowledge entries only; session notes from `note` have none. `read` counts as before, in the
-  store of the file it read. `--track` on the CLI (`track: true` in the API) counts the returned
-  hits as before. `decay` still only lists candidates and never deletes or archives anything; it
+  stay unchanged (opening a store can still write, as for every command: a one-time migration
+  after an update, or an installed extension's startup hook). The counters exist for knowledge entries only; session notes from `note` have none. `read` counts as before, in the
+  store of the file it read. `--track` on the CLI (or `--track true`; `track: true` in the API) counts the
+  returned hits as before; any other value counts nothing. `decay` still only lists candidates and never deletes or archives anything; it
   now measures reads, so an entry read fewer than `--min-access` times (default 2) is listed
   however new it is. Existing stores keep their counters; from now on they grow only with
   `read`, so `decay` lists noticeably more entries — pass `--track` to `search` to keep the old
