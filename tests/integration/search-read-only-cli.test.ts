@@ -12,7 +12,7 @@ const query = "prism";
 
 function snapshot(dir: string) {
   // Flush CLI writes from the WAL into the index before comparing bytes.
-  for (const file of readdirSync(dir, { recursive: true })) {
+  for (const file of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
     if (!file.endsWith(".sqlite")) continue;
     const db = new Database(join(dir, file));
     try {

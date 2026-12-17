@@ -44,7 +44,7 @@ describe("decay only proposes archive candidates", () => {
 
   function snapshot() {
     // Flush CLI writes from the WAL into the index before comparing bytes.
-    for (const file of readdirSync(baseDir, { recursive: true })) {
+    for (const file of readdirSync(baseDir, { recursive: true, encoding: "utf8" })) {
       if (!file.endsWith(".sqlite")) continue;
       const db = new Database(join(baseDir, file));
       try {
