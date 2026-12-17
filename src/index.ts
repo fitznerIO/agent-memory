@@ -1020,12 +1020,15 @@ export function createMemorySystem(
             };
           }),
         );
-        // Same access tracking as a search with a query (#11 is undecided; unchanged here).
-        for (const r of page) {
-          try {
-            await indexOf(r.storeSource).updateAccessTracking(r.id);
-          } catch {
-            // Best-effort
+        // search only reads (#11): appearing in a result list is not an access. Only with
+        // `track` are the returned hits counted, in their own store, as before.
+        if (input.track) {
+          for (const r of page) {
+            try {
+              await indexOf(r.storeSource).updateAccessTracking(r.id);
+            } catch {
+              // Best-effort
+            }
           }
         }
         return { results: page, totalFound: matches.length };
@@ -1119,13 +1122,17 @@ export function createMemorySystem(
         }),
       );
 
-      // Access tracking: update last_accessed and access_count for returned results
-      for (const r of enrichedResults) {
-        if (r.id) {
-          try {
-            await indexOf(r.storeSource).updateAccessTracking(r.id);
-          } catch {
-            // Best-effort
+      // search only reads (#11): appearing in a result list is not an access, and a search must
+      // not change what decay reports. Only with `track` are the returned hits counted, in their
+      // own store, as before. `read` is the access.
+      if (input.track) {
+        for (const r of enrichedResults) {
+          if (r.id) {
+            try {
+              await indexOf(r.storeSource).updateAccessTracking(r.id);
+            } catch {
+              // Best-effort
+            }
           }
         }
       }

@@ -120,6 +120,11 @@ export interface MemorySearchInput {
   until?: string;
   /** "score" (default with a query) or "date" (newest created first; default without a query). */
   sort?: "score" | "date";
+  /**
+   * Count the returned hits as accessed (last_accessed, access_count), as search did before #11.
+   * Default false: search only reads. `read` always counts.
+   */
+  track?: boolean;
 }
 
 export interface MemorySearchOutput {
