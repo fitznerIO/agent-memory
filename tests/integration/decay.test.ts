@@ -30,7 +30,7 @@ describe("Decay / Lifecycle Management", () => {
 
   describe("access tracking", () => {
     test(
-      "updates access_count on search",
+      "search does not update access_count; with track it does",
       async () => {
         // Create an entry
         const entry = await system.memoryStore({
@@ -44,18 +44,23 @@ describe("Decay / Lifecycle Management", () => {
         const before = await system.searchIndex.getKnowledgeById(entry.id);
         expect(before).not.toBeNull();
         expect(before!.accessCount).toBe(0);
+        expect(before!.lastAccessed).toBeUndefined();
 
-        // Search for it (should trigger access tracking)
-        await system.search({
+        const input = {
           query: "access tracking test",
           limit: 5,
           minScore: 0.0,
-        });
+        };
+        const { results } = await system.search(input);
+        expect(results.some((r) => r.id === entry.id)).toBe(true);
+        const plain = await system.searchIndex.getKnowledgeById(entry.id);
+        expect(plain?.accessCount).toBe(0);
+        expect(plain?.lastAccessed).toBe(before!.lastAccessed);
 
-        // Verify access count increased
+        await system.search({ ...input, track: true });
         const after = await system.searchIndex.getKnowledgeById(entry.id);
         expect(after).not.toBeNull();
-        expect(after!.accessCount).toBeGreaterThan(0);
+        expect(after!.accessCount).toBe(1);
         expect(after!.lastAccessed).toBeDefined();
       },
       TEST_TIMEOUT,
