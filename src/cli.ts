@@ -460,8 +460,9 @@ Examples:
                   .filter(Boolean)
               : undefined,
             connected_to: flags["connected-to"] ?? flags.connected_to,
-            // search only reads; --track counts the hits as accessed, as before #11.
-            track: flags.track !== undefined && flags.track !== "false",
+            // search only reads; a bare --track counts the hits as accessed, as before #11. Any
+            // other value ("false", "0", a typo) does not: the safe default is not writing.
+            track: flags.track === "true",
           });
         } catch (error) {
           // Bad --type or date reaches here; name the flag the way the user typed it.
