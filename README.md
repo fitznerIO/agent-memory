@@ -312,6 +312,32 @@ substitute rank. The same query can order its top results differently at
 ranks as if the limit were five times larger) can order shared hits differently from
 one without.
 
+### Access tracking and decay
+
+**Only `read` counts as an access.** Reading an entry (`read --path …`, `read()` in the API) sets
+its `last_accessed` to now and adds 1 to its `access_count`, in the index of the store the file
+was read from. `search` only reads: appearing in a result list is not an access, and a search
+leaves the files and the search index of both stores unchanged (#11; SQLite's transient `-shm`
+file aside). Pass `--track` (`track: true` in the API)
+to count every returned hit as accessed, as `search` did before. The extension facade's
+`search` does not count either; its `read(id)` is an index lookup, not an access.
+
+**`decay` uses these counters and only proposes.** `decay` (`getArchiveCandidates()`) looks at
+the knowledge entries of the project store and lists an entry unless it was read at least
+`--min-access` times (default 2) **and** its last access — or, if it was never read, its creation —
+is less than `--max-age` days ago (default 90; ×2 for decisions and patterns, ×1.5 for incidents
+and workflows). An entry read fewer than `--min-access` times is therefore always listed, however
+new it is. Entries with active connections are listed as `connected_but_stale` (review rather
+than archive), the rest as `archive_candidate`. `decay` never deletes, moves, archives or changes
+anything; acting on a candidate (`forget`, `update`) is up to the caller.
+
+`rebuild-index` resets every entry's `access_count` to 0 and clears `last_accessed` (#15).
+
+**Existing stores.** Counters already in a store stay as they are; from now on they only grow
+when an entry is read, so entries that were only found by searches fall behind and `decay` lists
+noticeably more of them. Whoever wants the old counting passes `--track` to `search`
+(`track: true`); nothing in the store is rewritten.
+
 ### Git Manager
 
 Every change is versioned with semantic commit messages:
@@ -411,8 +437,14 @@ bun run cli -- search --type decision,incident --since 2026-11-01 --until 2026-1
 # A query, ordered by date instead of score
 bun run cli -- search --query "webhook" --sort date
 
-# Read a specific memory
+# search only reads; --track counts the hits as accessed (as search did before #11)
+bun run cli -- search --query "webhook" --track
+
+# Read a specific memory (counts as an access: last_accessed, access_count)
 bun run cli -- read --path "semantic/abc123.md"
+
+# List archive candidates by access (only read counts); lists only, never deletes or archives
+bun run cli -- decay --max-age 90 --min-access 2
 
 # Update a memory (replaces the body)
 bun run cli -- update --path "semantic/abc.md" --content "New content" --reason "Updated info"
@@ -641,8 +673,8 @@ await memory.stop();
 | Method | Input | Description |
 |--------|-------|-------------|
 | `note` | `{ content, type, importance }` | Save a session note |
-| `search` | `{ query, type?, limit?, minScore?, tags?, connected_to? }` | Hybrid search across all memories |
-| `read` | `{ path }` | Read a specific memory file |
+| `search` | `{ query, type?, limit?, minScore?, tags?, connected_to?, track? }` | Hybrid search across all memories. Read-only; `track: true` counts the hits as accessed |
+| `read` | `{ path }` | Read a specific memory file; counts as an access (`last_accessed`, `access_count`) |
 | `update` | `{ path, content, reason, mode? }` | Update content + auto-reindex. `mode: "append"` keeps the existing body and adds to it; default is `"replace"` |
 | `forget` | `{ query, scope, confirm }` | Works on the project store only. A `query` that is one entry id deletes exactly that entry, or nothing if no entry has it; if several files have that id, nothing is deleted and the message names them. An id is a registered prefix and a number (`dec-012`, `note 130`, `note #130`, `DEC‑012`, `note #١٣٠`; the prefixes are `dec`, `entity`, `inc`, `pat`, `wf`, `note`, `session` and those of installed extensions) or a UUID. Case, any spaces or punctuation between the parts, digits of any script and surrounding punctuation are ignored. A prefix and a number always count as an id (`session 3`), even if an entry contains those words as text; `gpt-5`, with no registered prefix, is text. A query that contains ids in a list or a sentence is refused. Any other `query` matches entries whose title or text contains it as a phrase: its words as whole words, in order, only spaces or punctuation between them, case-insensitive (`rat` does not match `rater`; a stem-only match is not enough). `forget` never picks from the matches: `scope: "entry"` deletes the one matching entry, `"topic"` up to 10. With more matches nothing is deleted, and the message gives the count and up to 10 ids (`success: false`). A query that matches nothing deletes nothing. A query full-text search cannot run (`A`) deletes nothing and says so. A query with upper-case `AND`, `OR` or `NOT` is refused and deletes nothing: write them in lower case or use the entry id. The phrase is checked against the file itself, but the candidates come from the search index: after editing files by hand, run `rebuild-index`, or text the index does not know yet is not found. If a delete fails half-way, forget stops and the answer lists the files already gone (`Forgot 1 of 2, then could not delete …`) |
 | `commit` | `{ message, type }` | Git commit with semantic type |

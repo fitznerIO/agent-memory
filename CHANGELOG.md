@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`search` only reads; only `read` counts as an access** (#11). Every returned hit used to get
+  `last_accessed` set to now and `access_count` + 1, so an entry that merely showed up in result
+  lists looked used and never became a `decay` candidate, and every measurement against a real
+  store changed it. Now `search` leaves the files and the search index of both stores unchanged — the query path,
+  the filter-only path and the extension facade's `search` alike. `read` counts as before, in the
+  store of the file it read. `--track` on the CLI (`track: true` in the API) counts the returned
+  hits as before. `decay` still only lists candidates and never deletes or archives anything; it
+  now measures reads, so an entry read fewer than `--min-access` times (default 2) is listed
+  however new it is. Existing stores keep their counters; from now on they grow only with
+  `read`, so `decay` lists noticeably more entries — pass `--track` to `search` to keep the old
+  counting. Nothing in the store is rewritten. README, CLI help and the memory skill describe
+  what counts as an access and how `decay` uses it.
+
 ### Added
 
 - **Exact matches first.** An entry whose title or text contains every query word

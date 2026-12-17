@@ -62,8 +62,9 @@ bunx agent-memory search --query "what to find" [--limit 5] [--min-score 0.0]
 - `--limit`: Max results (default: 5)
 - `--min-score`: Minimum relevance score 0.0-1.0 (default: 0.3, use 0.0 for broad search)
 - `--no-global`: Only search project store
+- `--track`: Count the hits as accessed (see `read`). Without it, search changes nothing in the store.
 
-Returns `{ results: [...], totalFound: N }`. Each result includes `storeSource: "project" | "global"`.
+`search` is read-only: being in a result list does not count as use. Returns `{ results: [...], totalFound: N }`. Each result includes `storeSource: "project" | "global"`.
 Results that contain every query word literally (case and ä/ae spelling ignored) come first and have
 `exactMatch: true` — keep the list order, their `score` can be lower than that of a result below them.
 `--min-score` never drops them. To find a name or term, search for it alone: every query word must be in
@@ -77,6 +78,9 @@ bunx agent-memory read --path "semantic/abc123.md"
 ```
 
 - `--path` (required): Relative file path (from search results `source` field)
+
+`read` is what counts as an access: it sets `last_accessed` and adds 1 to `access_count`. `decay` uses
+these counters, so read the entries you actually use instead of relying on the search result text.
 
 ### update — Modify existing memory
 
@@ -100,6 +104,17 @@ bunx agent-memory forget --query "what to forget" --scope entry --confirm
   containing the phrase) — default: entry. With more matches nothing is deleted; the answer
   lists the ids, so forget the one you mean by its id
 - `--confirm` (required): Must be present to actually delete
+
+### decay — List archive candidates
+
+```bash
+bunx agent-memory decay [--max-age 90] [--min-access 2]
+```
+
+Lists project entries that were read fewer than `--min-access` times or not read for `--max-age` days
+(longer for decisions, patterns, incidents and workflows). Only `read` counts as an access, so an entry that
+is only ever found by search shows up here. `decay` only lists; it never deletes or archives anything —
+decide per entry, and use `forget` or `update` yourself.
 
 ### commit — Save to git
 
@@ -128,7 +143,8 @@ bunx agent-memory commit --message "Description of changes" --type <commit-type>
 ## Best Practices
 
 - Save early, save often. It's better to have too many memories than too few.
-- Use `search` at the start of sessions to recall relevant context.
+- Use `search` at the start of sessions to recall relevant context, then `read` the entries you use:
+  only `read` counts as use for `decay`.
 - Set importance to `high` for user preferences and critical facts.
 - Commit after making several notes to persist them in git history.
 - Use descriptive content — future searches rely on text similarity.
