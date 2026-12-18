@@ -1313,23 +1313,41 @@ export function createMemorySystem(
           const projectFile = await realFile(
             join(config.baseDir, paths[0] as string),
           );
-          const globalPaths: string[] = [];
+          // Konflikte nach realem Pfad: Datei-Scan UND globaler Suchindex. Der Scan allein fiel
+          // "offen" aus — eine unlesbare, kaputte oder umbenannte globale Datei ergab keinen Treffer,
+          // obwohl search den Eintrag aus dem Index weiter zeigt, und forget löschte den Projekteintrag.
+          const conflicts = new Map<string, { path: string; title?: string }>();
           for (const path of await global.store.findPathsById(queryId)) {
-            if (
-              (await realFile(join(config.globalDir, path))) !== projectFile
-            ) {
-              globalPaths.push(path);
+            const real = await realFile(join(config.globalDir, path));
+            if (real !== projectFile && !conflicts.has(real)) {
+              conflicts.set(real, { path });
             }
           }
-          if (globalPaths.length > 0) {
+          const indexed = await global.searchIndex.getKnowledgeById(queryId);
+          if (indexed) {
+            const real = await realFile(
+              join(config.globalDir, indexed.filePath),
+            );
+            const known = conflicts.get(real);
+            if (known) known.title = indexed.title;
+            else if (real !== projectFile) {
+              conflicts.set(real, {
+                path: indexed.filePath,
+                title: indexed.title,
+              });
+            }
+          }
+          if (conflicts.size > 0) {
             const globalTitles = await Promise.all(
-              globalPaths.map(async (path) => {
+              [...conflicts.values()].map(async ({ path, title }) => {
                 try {
                   return (
-                    (await global.store.readByPath(path)).metadata.title || path
+                    (await global.store.readByPath(path)).metadata.title ||
+                    title ||
+                    path
                   );
                 } catch {
-                  return path;
+                  return title || path;
                 }
               }),
             );
