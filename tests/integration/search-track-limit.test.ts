@@ -145,4 +145,11 @@ describe("search tracking with limits and CLI values", () => {
     () => checkLimitedSearch(() => cli("--limit", "1", "--track")),
     TEST_TIMEOUT,
   );
+
+  // README und CHANGELOG versprechen auch die ausgeschriebene Form "--track true".
+  test(
+    "CLI --limit 1 with --track true counts only the returned hit",
+    () => checkLimitedSearch(() => cli("--limit", "1", "--track", "true")),
+    TEST_TIMEOUT,
+  );
 });

@@ -1,4 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  setSystemTime,
+  test,
+} from "bun:test";
 import { join } from "node:path";
 import { createMemorySystem } from "../../src/index.ts";
 import type { MemorySystem } from "../../src/index.ts";
@@ -46,6 +53,21 @@ describe("decay reason names why an entry is listed", () => {
       minAccessCount: 0,
     });
     const entry = result.candidates.find((c) => c.title === "Fresh note");
-    expect(entry?.reason).toMatch(/^Not read for \d+ days \(more than 0\)$/);
+    expect(entry?.reason).toMatch(/^Not read for \d+ days \(limit 0\)$/);
+  });
+
+  // 90,7 Tage bei --max-age 90: gelistet, und der Text darf nicht "90 days (more than 90)" sagen.
+  test("an entry just past the limit: the reason stays true", async () => {
+    setSystemTime(new Date(Date.now() + 90.7 * 24 * 60 * 60 * 1000));
+    try {
+      const result = await system.getArchiveCandidates({
+        maxAgeDays: 90,
+        minAccessCount: 0,
+      });
+      const entry = result.candidates.find((c) => c.title === "Fresh note");
+      expect(entry?.reason).toBe("Not read for 90 days (limit 90)");
+    } finally {
+      setSystemTime();
+    }
   });
 });

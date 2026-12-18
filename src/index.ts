@@ -2116,7 +2116,9 @@ export function createMemorySystem(
             reason:
               entry.accessCount < minAccessCount
                 ? `Read ${entry.accessCount} ${entry.accessCount === 1 ? "time" : "times"} (fewer than ${minAccessCount})`
-                : `Not read for ${Math.round(daysSinceAccess)} days (more than ${effectiveMaxAge})`,
+                : // Abgerundet und "limit": gelistet wird ab genau effectiveMaxAge Tagen, gerundet
+                  // ergäbe 90,3 Tage "Not read for 90 days (more than 90)".
+                  `Not read for ${Math.floor(daysSinceAccess)} days (limit ${effectiveMaxAge})`,
           });
         }
       }

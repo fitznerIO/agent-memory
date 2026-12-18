@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { createMemorySystem } from "../../src/index.ts";
 import type { MemorySearchOutput } from "../../src/shared/types.ts";
@@ -180,6 +180,29 @@ describe("CLI search", () => {
     "--help mentions --track",
     () => {
       expect(cli("--help")).toContain("--track");
+    },
+    TEST_TIMEOUT,
+  );
+
+  // -h gibt die Hilfe aus, bevor ein Store geöffnet wird: in einem leeren Ordner entsteht nichts.
+  test(
+    "-h prints the help without creating a store",
+    async () => {
+      const empty = await createTempDir();
+      try {
+        const result = Bun.spawnSync([
+          "bun",
+          CLI,
+          "-h",
+          "--project-dir",
+          empty,
+        ]);
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        expect(result.stdout.toString()).toContain("--track");
+        expect(existsSync(join(empty, ".agent-memory"))).toBe(false);
+      } finally {
+        await cleanupTempDir(empty);
+      }
     },
     TEST_TIMEOUT,
   );
