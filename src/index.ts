@@ -2111,7 +2111,12 @@ export function createMemorySystem(
             importance,
             activeConnections: 0,
             status: "archive_candidate",
-            reason: `Not accessed for ${Math.round(daysSinceAccess)} days, ${entry.accessCount} total accesses`,
+            // Der Grund nennt die Bedingung, die zutrifft: seit #11 zählt nur read, und neue Einträge
+            // stehen wegen zu weniger Lesezugriffe hier, nicht wegen ihres Alters.
+            reason:
+              entry.accessCount < minAccessCount
+                ? `Read ${entry.accessCount} ${entry.accessCount === 1 ? "time" : "times"} (fewer than ${minAccessCount})`
+                : `Not read for ${Math.round(daysSinceAccess)} days (more than ${effectiveMaxAge})`,
           });
         }
       }

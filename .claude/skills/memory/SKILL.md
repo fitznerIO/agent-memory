@@ -113,7 +113,7 @@ bunx agent-memory decay [--max-age 90] [--min-access 2]
 ```
 
 Lists project entries that were read fewer than `--min-access` times or not read for `--max-age` days
-(longer for decisions, patterns, incidents and workflows). Only `read` counts as an access, so an entry that
+(longer for decisions, patterns, incidents and workflows). Only `read` (and `search --track`) counts as an access, so an entry that
 is only ever found by search shows up here. `decay` only lists; it never deletes or archives anything —
 decide per entry, and use `forget` or `update` yourself.
 
@@ -145,7 +145,7 @@ bunx agent-memory commit --message "Description of changes" --type <commit-type>
 
 - Save early, save often. It's better to have too many memories than too few.
 - Use `search` at the start of sessions to recall relevant context, then `read` the entries you use:
-  only `read` counts as use for `decay`.
+  only `read` (or `search --track`) counts as use for `decay`.
 - Set importance to `high` for user preferences and critical facts.
 - Commit after making several notes to persist them in git history.
 - Use descriptive content — future searches rely on text similarity.
