@@ -65,7 +65,8 @@ describe("forget(): the global-id guard also asks the global search index", () =
     });
     expect(result.success).toBe(false);
     expect(result.forgotten).toEqual([]);
-    expect(result.message).toContain("global store");
+    // Genau ein Titel, aus der Datei oder ersatzweise aus dem Index — kein Pfad, keine Dublette.
+    expect(result.message).toContain('global store ("Granite quarry")');
     expect(existsSync(projectFile)).toBe(true);
   };
 
@@ -86,6 +87,17 @@ describe("forget(): the global-id guard also asks the global search index", () =
     async () => {
       renameSync(globalFile, join(globalFile, "..", "granite.md"));
       globalFile = join(globalFile, "..", "granite.md");
+      await expectRefusal();
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "global file renamed, id prefix kept",
+    async () => {
+      const renamed = join(globalFile, "..", "dec-001-granite-renamed.md");
+      renameSync(globalFile, renamed);
+      globalFile = renamed;
       await expectRefusal();
     },
     TEST_TIMEOUT,

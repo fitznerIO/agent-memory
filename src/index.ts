@@ -1359,7 +1359,7 @@ export function createMemorySystem(
             return {
               success: false,
               forgotten: [],
-              message: `The id "${queryId}" is in the project store ("${title}") and in the global store (${globalTitles.map((t) => `"${t}"`).join(", ")}). forget deletes in the project store only, and a search hit with this id may be the global entry. Nothing was forgotten. To delete the project entry, forget the id with the global store switched off: --query ${shellWord(queryId)} --no-global`,
+              message: `The id "${queryId}" is in the project store ("${title}") and in the global store (${[...new Set(globalTitles)].map((t) => `"${t}"`).join(", ")}). forget deletes in the project store only, and a search hit with this id may be the global entry. Nothing was forgotten. To delete the project entry, forget the id with the global store switched off: --query ${shellWord(queryId)} --no-global`,
             };
           }
         }

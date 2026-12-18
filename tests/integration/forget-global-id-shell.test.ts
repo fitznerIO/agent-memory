@@ -13,10 +13,9 @@ const TEST_TIMEOUT = 120_000;
 function parseSuggestedArguments(message: string): string[] {
   const start = message.indexOf("--query ");
   expect(start).toBeGreaterThanOrEqual(0);
-  const noGlobal = message.indexOf("--no-global", start);
-  expect(noGlobal).toBeGreaterThanOrEqual(0);
-  const end = noGlobal + "--no-global".length;
-  const args = message.slice(start, end);
+  // Bis zum Ende der Nachricht: ein angehängter Punkt ("--no-global.") wäre ein unbekanntes Flag.
+  expect(message.endsWith("--no-global")).toBe(true);
+  const args = message.slice(start);
   const process = Bun.spawnSync([
     "sh",
     "-c",
