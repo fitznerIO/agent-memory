@@ -89,25 +89,31 @@ describe("search review fixes (#36)", () => {
       ?.accessCount,
   });
 
-  test("a filter-only hit in the global store counts the access there", async () => {
+  test("a tracked filter-only hit in the global store counts the access there", async () => {
     const before = await counts();
     const result = await system.search({ tags: ["beta"] });
     expect(result.results.map((r) => r.storeSource)).toEqual(["global"]);
+    expect(await counts()).toEqual(before);
+
+    await system.search({ tags: ["beta"], track: true });
     const after = await counts();
     expect(after.global).toBe((before.global ?? 0) + 1);
     expect(after.project).toBe(before.project);
   });
 
-  test("a query hit in the global store counts the access there", async () => {
+  test("a tracked query hit in the global store counts the access there", async () => {
     const before = await counts();
     const result = await system.search({
       query: "globalonlyword Granite quarry",
     });
     expect(result.results[0]?.storeSource).toBe("global");
+    expect(await counts()).toEqual(before);
+
+    await system.search({ query: "globalonlyword Granite quarry", track: true });
     const after = await counts();
     expect(after.global).toBeGreaterThan(before.global ?? 0);
     expect(after.project).toBe(before.project);
-  });
+  }, TEST_TIMEOUT);
 
   test("--sort date picks the newest hit before the limit cuts", async () => {
     const result = await system.search({
@@ -122,7 +128,7 @@ describe("search review fixes (#36)", () => {
     });
     expect(byScore.results.map((r) => r.title)).toEqual(["Old webhook"]);
     expect(result.results.map((r) => r.title)).toEqual(["New webhook"]);
-  });
+  }, TEST_TIMEOUT);
 
   test("reading a global file counts the access in the global store", async () => {
     const hit = (await system.search({ tags: ["beta"] })).results[0];

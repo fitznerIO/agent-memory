@@ -1020,12 +1020,15 @@ export function createMemorySystem(
             };
           }),
         );
-        // Same access tracking as a search with a query (#11 is undecided; unchanged here).
-        for (const r of page) {
-          try {
-            await indexOf(r.storeSource).updateAccessTracking(r.id);
-          } catch {
-            // Best-effort
+        // search only reads (#11): appearing in a result list is not an access. Only with
+        // `track` are the returned hits counted, in their own store, as before.
+        if (input.track) {
+          for (const r of page) {
+            try {
+              await indexOf(r.storeSource).updateAccessTracking(r.id);
+            } catch {
+              // Best-effort
+            }
           }
         }
         return { results: page, totalFound: matches.length };
@@ -1119,13 +1122,17 @@ export function createMemorySystem(
         }),
       );
 
-      // Access tracking: update last_accessed and access_count for returned results
-      for (const r of enrichedResults) {
-        if (r.id) {
-          try {
-            await indexOf(r.storeSource).updateAccessTracking(r.id);
-          } catch {
-            // Best-effort
+      // search only reads (#11): appearing in a result list is not an access, and a search must
+      // not change what decay reports. Only with `track` are the returned hits counted, in their
+      // own store, as before. `read` is the access.
+      if (input.track) {
+        for (const r of enrichedResults) {
+          if (r.id) {
+            try {
+              await indexOf(r.storeSource).updateAccessTracking(r.id);
+            } catch {
+              // Best-effort
+            }
           }
         }
       }
@@ -2104,7 +2111,14 @@ export function createMemorySystem(
             importance,
             activeConnections: 0,
             status: "archive_candidate",
-            reason: `Not accessed for ${Math.round(daysSinceAccess)} days, ${entry.accessCount} total accesses`,
+            // Der Grund nennt die Bedingung, die zutrifft: seit #11 zählt nur read, und neue Einträge
+            // stehen wegen zu weniger Lesezugriffe hier, nicht wegen ihres Alters.
+            reason:
+              entry.accessCount < minAccessCount
+                ? `Read ${entry.accessCount} ${entry.accessCount === 1 ? "time" : "times"} (fewer than ${minAccessCount})`
+                : // Abgerundet und "limit": gelistet wird ab genau effectiveMaxAge Tagen, gerundet
+                  // ergäbe 90,3 Tage "Not read for 90 days (more than 90)".
+                  `Not read for ${Math.floor(daysSinceAccess)} days (limit ${effectiveMaxAge})`,
           });
         }
       }

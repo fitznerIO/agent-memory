@@ -272,14 +272,22 @@ async function main(
 ): Promise<void> {
   const { command, positionals, flags } = parseArgs(argv);
 
-  if (!command || command === "help") {
+  if (
+    !command ||
+    command === "help" ||
+    command === "--help" ||
+    command === "-h"
+  ) {
     printOut(`agent-memory — Persistent memory for AI agents
 
 Commands:
   note           Save a note to memory
   search         Hybrid search across all memories; filters: --type a,b --tags x
                  --since/--until YYYY-MM-DD --sort date|score (--query optional with a filter)
-  read           Read a specific memory file
+                 Read-only: does not count as an access. --track counts the hits as accessed
+                 (last_accessed, access_count), as search did before
+  read           Read a specific memory file; counts as an access (last_accessed, access_count),
+                 which decay uses
   update         Update memory content (--mode replace|append, default: replace)
   forget         Delete one id, or the entries containing the query as a phrase (entry: 1, topic: up to 10)
   commit         Git commit pending changes
@@ -290,7 +298,8 @@ Commands:
   traverse       Navigate knowledge network (v2-lite)
   rebuild-index  Rebuild search index from markdown files (re-embeds all)
   consolidate    Run consolidation on session notes
-  decay          Show archive candidates based on access patterns
+  decay          Show archive candidates based on access patterns (only read counts as access;
+                 decay only lists, it never deletes or archives)
   migrate        Run migrations (split-files)
   extensions     Manage extensions: list | install <name> | uninstall <name> | status [name]
                  (newly installed tools become callable on the next invocation)
@@ -451,6 +460,10 @@ Examples:
                   .filter(Boolean)
               : undefined,
             connected_to: flags["connected-to"] ?? flags.connected_to,
+            // search only reads; --track (a bare flag, or --track true) counts the hits as accessed,
+            // as before #11. Any other value ("false", "0", a typo) does not: the safe default is
+            // not writing.
+            track: flags.track === "true",
           });
         } catch (error) {
           // Bad --type or date reaches here; name the flag the way the user typed it.

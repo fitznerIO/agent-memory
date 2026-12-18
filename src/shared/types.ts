@@ -120,6 +120,11 @@ export interface MemorySearchInput {
   until?: string;
   /** "score" (default with a query) or "date" (newest created first; default without a query). */
   sort?: "score" | "date";
+  /**
+   * Count the returned knowledge entries as accessed (last_accessed, access_count), as search did
+   * before #11. Default false: search writes nothing. `read` of a knowledge entry always counts.
+   */
+  track?: boolean;
 }
 
 export interface MemorySearchOutput {
