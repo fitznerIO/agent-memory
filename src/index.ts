@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { mkdir, realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { createConsolidationAgent } from "./consolidation/agent.ts";
 import type { ExistingEntry } from "./consolidation/types.ts";
 import { createEmbeddingEngine } from "./embedding/engine.ts";
@@ -398,6 +398,26 @@ const NON_WORD = "[^\\p{L}\\p{M}\\p{N}_]";
 const FORGET_TOPIC_MAX = 10;
 /** How many ids a refusal lists before "and N more". */
 const FORGET_LISTED_IDS = 10;
+
+/**
+ * A word for a command a message suggests, safe to paste into a POSIX shell: as is when it holds
+ * only letters, digits, ".", "_" and "-", otherwise in single quotes. Built-in ids stay plain; an
+ * extension may register an id prefix with any characters (";", spaces).
+ */
+function shellWord(word: string): string {
+  return /^[A-Za-z0-9._-]+$/.test(word)
+    ? word
+    : `'${word.replaceAll("'", "'\\''")}'`;
+}
+
+/** The real path of a file (symlinks resolved), or its absolute path if it cannot be resolved. */
+async function realFile(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    return resolve(path);
+  }
+}
 
 /**
  * Digits of any script as ASCII: "١٣٠" and "１３０" become "130". Unicode encodes every set of
@@ -1260,7 +1280,7 @@ export function createMemorySystem(
         return {
           success: false,
           forgotten: [],
-          message: `The query contains entry ids (${ids.join(", ")}). Nothing was forgotten: forget one id at a time, e.g. --query ${ids[0]}.`,
+          message: `The query contains entry ids (${ids.join(", ")}). Nothing was forgotten: forget one id at a time, e.g. --query ${shellWord(ids[0] as string)}`,
         };
       }
       const queryId = ids[0];
@@ -1283,7 +1303,67 @@ export function createMemorySystem(
             message: `${paths.length} files have the id "${queryId}": ${paths.join(", ")}. Nothing was forgotten: fix the duplicate ids first.`,
           };
         }
-        targets = [await project.store.readByPath(paths[0] as string)];
+        const target = await project.store.readByPath(paths[0] as string);
+        // search lists hits of both stores, and each store numbers its ids on its own. If the
+        // global store has this id too, the id the caller saw may be the global entry, and forget
+        // (project store only) would delete a different one. Picking one is not forget's call.
+        if (global && config.globalDir) {
+          // One folder can serve as both stores (the CLI run where the project root resolves to
+          // the global default). A global match that is the very same file is no conflict.
+          const projectFile = await realFile(
+            join(config.baseDir, paths[0] as string),
+          );
+          // Konflikte nach realem Pfad: Datei-Scan UND globaler Suchindex. Der Scan allein fiel
+          // "offen" aus — eine unlesbare, kaputte oder umbenannte globale Datei ergab keinen Treffer,
+          // obwohl search den Eintrag aus dem Index weiter zeigt, und forget löschte den Projekteintrag.
+          const conflicts = new Map<string, { path: string; title?: string }>();
+          for (const path of await global.store.findPathsById(queryId)) {
+            const real = await realFile(join(config.globalDir, path));
+            if (real !== projectFile && !conflicts.has(real)) {
+              conflicts.set(real, { path });
+            }
+          }
+          const indexed = await global.searchIndex.getKnowledgeById(queryId);
+          if (indexed) {
+            const real = await realFile(
+              join(config.globalDir, indexed.filePath),
+            );
+            const known = conflicts.get(real);
+            if (known) known.title = indexed.title;
+            else if (real !== projectFile) {
+              conflicts.set(real, {
+                path: indexed.filePath,
+                title: indexed.title,
+              });
+            }
+          }
+          if (conflicts.size > 0) {
+            const globalTitles = await Promise.all(
+              [...conflicts.values()].map(async ({ path, title }) => {
+                try {
+                  return (
+                    (await global.store.readByPath(path)).metadata.title ||
+                    title ||
+                    path
+                  );
+                } catch {
+                  return title || path;
+                }
+              }),
+            );
+            const title = target.metadata.title || (paths[0] as string);
+            // The way out names the id, not the title: a title is free text and may itself be an
+            // id ("dec-002") or contain one, and forget treats such a query as an id or refuses it.
+            // The command ends the message without a period: copied along, "--no-global." is an
+            // unknown flag the CLI ignores, and the same refusal comes back.
+            return {
+              success: false,
+              forgotten: [],
+              message: `The id "${queryId}" is in the project store ("${title}") and in the global store (${[...new Set(globalTitles)].map((t) => `"${t}"`).join(", ")}). forget deletes in the project store only, and a search hit with this id may be the global entry. Nothing was forgotten. To delete the project entry, forget the id with the global store switched off: --query ${shellWord(queryId)} --no-global`,
+            };
+          }
+        }
+        targets = [target];
       } else {
         // Otherwise only entries that contain the query as a phrase are deleted. The hybrid score
         // cannot decide that: it is min-max normalised per call, so the best candidate always

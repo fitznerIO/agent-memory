@@ -99,6 +99,9 @@ bunx agent-memory forget --query "what to forget" --scope entry --confirm
 - `--scope`: `entry` (the one entry with that id or phrase) or `topic` (up to 10 entries
   containing the phrase) — default: entry. With more matches nothing is deleted; the answer
   lists the ids, so forget the one you mean by its id
+- forget works on the project store only. If the global store has an entry with the same id,
+  nothing is deleted (a search hit with that id may be the global entry); to delete the project
+  entry, add `--no-global`
 - `--confirm` (required): Must be present to actually delete
 
 ### commit — Save to git
